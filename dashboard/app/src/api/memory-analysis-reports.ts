@@ -1,3 +1,4 @@
+import { collectReportPages, REPORT_PAGE_SIZE } from "./memory-report-pagination";
 import { useMutation, useQuery } from "@tanstack/react-query";
 
 const ANALYSIS_API_BASE =
@@ -120,23 +121,21 @@ async function requestMemoryAnalysisReports(
   spaceId: string,
   type?: MemoryAnalysisReportType,
 ): Promise<MemoryAnalysisReportListResponse> {
-  const params = type ? `?${new URLSearchParams({ type })}` : "";
-  const response = await fetch(`${ANALYSIS_API_BASE}/v1/memory-analysis/report/list${params}`, {
-    headers: {
-      "x-mem9-api-key": spaceId.trim(),
-    },
+  const reports = await collectReportPages(async (offset) => {
+    const params = new URLSearchParams({ limit: String(REPORT_PAGE_SIZE), offset: String(offset) });
+    if (type) params.set("type", type);
+    const response = await fetch(`${ANALYSIS_API_BASE}/v1/memory-analysis/report/list?${params}`, {
+      headers: { "x-mem9-api-key": spaceId.trim() },
+    });
+    if (!response.ok) {
+      const body = await response.json().catch(() => null) as { message?: string; error?: string } | null;
+      throw new Error(body?.message || body?.error || `Memory analysis report API error ${response.status}`);
+    }
+    const body = await response.json() as Partial<MemoryAnalysisReportListResponse> | Partial<MemoryAnalysisReport>[];
+    const page = Array.isArray(body) ? body : body.reports;
+    return Array.isArray(page) ? page.map(normalizeReport) : [];
   });
-
-  if (!response.ok) {
-    const body = await response.json().catch(() => null) as { message?: string; error?: string } | null;
-    throw new Error(body?.message || body?.error || `Memory analysis report API error ${response.status}`);
-  }
-
-  const body = await response.json() as Partial<MemoryAnalysisReportListResponse> | Partial<MemoryAnalysisReport>[];
-  const reports = Array.isArray(body) ? body : body.reports;
-  return {
-    reports: Array.isArray(reports) ? reports.map(normalizeReport) : [],
-  };
+  return { reports };
 }
 
 async function requestAnalyzeMemorySource(
