@@ -15,6 +15,8 @@ func TestMiniMaxSerializedRequests(t *testing.T) {
 		thinking string
 		split    bool
 	}{
+		{"MiniMax-M4", "adaptive", false},
+		{"MiniMax-M4-custom", "", false},
 		{"MiniMax-M3.1-Flash", "adaptive", false},
 		{"minimax-m3.1-flash", "adaptive", false},
 		{"MiniMax-M3", "disabled", false},

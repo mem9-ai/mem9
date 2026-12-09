@@ -388,8 +388,8 @@ func disableThinkingOptions(model string) *bool {
 
 func minimaxThinkingOptions(model string) *thinkingOptions {
 	switch strings.ToLower(model) {
-	case "minimax-m3.1-flash":
-		// Flash only supports adaptive thinking; disabling it is rejected.
+	case "minimax-m3.1-flash", "minimax-m4":
+		// These models require adaptive thinking.
 		return &thinkingOptions{Type: "adaptive"}
 	case "minimax-m3":
 		return &thinkingOptions{Type: "disabled"}
