@@ -53,7 +53,7 @@ func (s *Server) runtimeResponseNotice(ctx context.Context, auth *domain.AuthInf
 		}
 		logger.WarnContext(ctx, "runtime state response notice omitted",
 			"tenant_id", logsafe.TenantID(authTenantID(auth)),
-			"cluster_id", logsafe.ClusterID(authClusterID(auth)),
+			"cluster_id", logsafe.ClusterIDForTenant(authClusterID(auth), authTenantID(auth)),
 			"err", logsafe.Error(err, authTenantID(auth), authClusterID(auth)),
 		)
 		return runtimeResponseNotice{}

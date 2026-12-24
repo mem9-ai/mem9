@@ -251,11 +251,11 @@ func (s *Server) defaultConfidenceRecallSearch(
 	}
 
 	if primaryErr := recallGenuineFailure(branches); primaryErr != nil {
-		s.logConfidenceRecallFailure(ctx, auth.ClusterID, start, primaryErr, branches)
+		s.logConfidenceRecallFailure(ctx, auth, start, primaryErr, branches)
 		return nil, 0, primaryErr
 	} else if serverDeadlineErr := recallServerDeadlineFailure(ctx, branches); serverDeadlineErr != nil {
 		if cancellationErr := recallNonServerCancellationFailure(branches); cancellationErr != nil {
-			s.logConfidenceRecallFailure(ctx, auth.ClusterID, start, cancellationErr, branches)
+			s.logConfidenceRecallFailure(ctx, auth, start, cancellationErr, branches)
 			return nil, 0, cancellationErr
 		}
 		partialWarnings = recallDeadlineWarnings(branches)
@@ -264,14 +264,14 @@ func (s *Server) defaultConfidenceRecallSearch(
 				observation.recordRecallPartial(partialWarnings)
 			}
 		} else {
-			s.logConfidenceRecallFailure(ctx, auth.ClusterID, start, serverDeadlineErr, branches)
+			s.logConfidenceRecallFailure(ctx, auth, start, serverDeadlineErr, branches)
 			return nil, 0, serverDeadlineErr
 		}
 	} else if ctx.Err() != nil {
-		s.logConfidenceRecallFailure(ctx, auth.ClusterID, start, ctx.Err(), branches)
+		s.logConfidenceRecallFailure(ctx, auth, start, ctx.Err(), branches)
 		return nil, 0, ctx.Err()
 	} else if err := recallCancellationFailure(branches); err != nil {
-		s.logConfidenceRecallFailure(ctx, auth.ClusterID, start, err, branches)
+		s.logConfidenceRecallFailure(ctx, auth, start, err, branches)
 		return nil, 0, err
 	}
 
@@ -296,7 +296,7 @@ func (s *Server) defaultConfidenceRecallSearch(
 		level = slog.LevelWarn
 	}
 	attrs := []any{
-		"cluster_id", logsafe.ClusterID(auth.ClusterID),
+		"cluster_id", logsafe.ClusterIDForTenant(auth.ClusterID, auth.TenantID),
 		"query_len", len(filter.Query),
 		"shape", recallQueryShapeLabel(profile.shape),
 		"selection_mode", stats.mode,
@@ -396,7 +396,7 @@ func recallDeadlineWarnings(branches [3]recallBranchResult) []recallWarning {
 
 func (s *Server) logConfidenceRecallFailure(
 	ctx context.Context,
-	clusterID string,
+	auth *domain.AuthInfo,
 	start time.Time,
 	primaryErr error,
 	branches [3]recallBranchResult,
@@ -436,7 +436,7 @@ func (s *Server) logConfidenceRecallFailure(
 	}
 	attrs := []slog.Attr{
 		slog.String("error_role", "recall_summary"),
-		slog.String("cluster_id", logsafe.ClusterID(clusterID)),
+		slog.String("cluster_id", logsafe.ClusterIDForTenant(auth.ClusterID, auth.TenantID)),
 		slog.String("primary_branch", primaryBranch),
 		slog.String("primary_error_class", classification.class),
 		slog.String("primary_error_source", classification.source),
@@ -451,7 +451,7 @@ func (s *Server) logConfidenceRecallFailure(
 		slog.String("session_outcome", recallBranchOutcome(branches[2].err)),
 		slog.Int64("session_ms", branches[2].duration.Milliseconds()),
 		slog.Int64("total_ms", time.Since(start).Milliseconds()),
-		slog.Any("err", logsafe.Error(primaryErr, clusterID)),
+		slog.Any("err", logsafe.Error(primaryErr, auth.ClusterID)),
 	}
 	if classification.upstreamStatus != 0 {
 		attrs = append(attrs, slog.Int("primary_upstream_status", classification.upstreamStatus))
@@ -662,7 +662,7 @@ func (s *Server) singlePoolConfidenceRecallSearch(
 		pinnedSelected = len(memories)
 	}
 	slog.InfoContext(ctx, "single-pool confidence recall",
-		"cluster_id", logsafe.ClusterID(auth.ClusterID),
+		"cluster_id", logsafe.ClusterIDForTenant(auth.ClusterID, auth.TenantID),
 		"query_len", len(filter.Query),
 		"shape", recallQueryShapeLabel(profile.shape),
 		"selection_mode", stats.mode,

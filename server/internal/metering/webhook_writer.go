@@ -278,7 +278,7 @@ func (w *webhookWriter) logDeliveryError(item queuedEvent, err error) {
 		"category", item.event.Category,
 		"event_type", eventType,
 		"tenant_id", logsafe.TenantID(item.event.TenantID),
-		"cluster_id", logsafe.ClusterID(item.event.ClusterID),
+		"cluster_id", logsafe.ClusterIDForTenant(item.event.ClusterID, item.event.TenantID),
 		"err", logsafe.Error(err, item.event.TenantID, item.event.ClusterID, item.event.APIKeySubject),
 	)
 }

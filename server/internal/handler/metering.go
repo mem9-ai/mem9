@@ -55,7 +55,7 @@ func (s *Server) recordIngestMetering(auth *domain.AuthInfo, svc resolvedSvc) {
 		}
 		logger.Warn("ingest metering skipped: count stats failed",
 			"tenant_id", logsafe.TenantID(auth.TenantID),
-			"cluster_id", logsafe.ClusterID(auth.ClusterID),
+			"cluster_id", logsafe.ClusterIDForTenant(auth.ClusterID, auth.TenantID),
 			"err", logsafe.Error(err, auth.TenantID, auth.ClusterID),
 		)
 		return

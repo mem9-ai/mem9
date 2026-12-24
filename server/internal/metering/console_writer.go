@@ -135,7 +135,7 @@ func (w *consoleRuntimeWriter) Record(evt Event) {
 			w.logger.Error("metering: runtime usage service event outbox upsert failed",
 				"operation_id", evt.OperationID,
 				"tenant_id", logsafe.TenantID(evt.TenantID),
-				"cluster_id", logsafe.ClusterID(evt.ClusterID),
+				"cluster_id", logsafe.ClusterIDForTenant(evt.ClusterID, evt.TenantID),
 				"payload_hash", item.payloadHash,
 				"err", logsafe.Error(err, evt.TenantID, evt.ClusterID, evt.APIKeySubject),
 			)
@@ -454,7 +454,7 @@ func (w *consoleRuntimeWriter) markTerminalFailed(item consoleQueuedEvent, reaso
 	w.logger.Error("metering: runtime usage service event terminal failed",
 		"operation_id", item.evt.OperationID,
 		"tenant_id", logsafe.TenantID(item.evt.TenantID),
-		"cluster_id", logsafe.ClusterID(item.evt.ClusterID),
+		"cluster_id", logsafe.ClusterIDForTenant(item.evt.ClusterID, item.evt.TenantID),
 		"payload_hash", item.payloadHash,
 		"reason", reason,
 	)
@@ -469,7 +469,7 @@ func (w *consoleRuntimeWriter) markRetryableFailure(item consoleQueuedEvent, err
 	w.logger.Warn("metering: runtime usage service delivery failed, will retry from outbox",
 		"operation_id", item.evt.OperationID,
 		"tenant_id", logsafe.TenantID(item.evt.TenantID),
-		"cluster_id", logsafe.ClusterID(item.evt.ClusterID),
+		"cluster_id", logsafe.ClusterIDForTenant(item.evt.ClusterID, item.evt.TenantID),
 		"payload_hash", item.payloadHash,
 		"err", logsafe.Error(err, item.evt.TenantID, item.evt.ClusterID, item.evt.APIKeySubject),
 	)
@@ -485,7 +485,7 @@ func (w *consoleRuntimeWriter) logInvalidEvent(evt Event, err error) {
 	w.logger.Error("metering: invalid runtime usage service event",
 		"operation_id", evt.OperationID,
 		"tenant_id", logsafe.TenantID(evt.TenantID),
-		"cluster_id", logsafe.ClusterID(evt.ClusterID),
+		"cluster_id", logsafe.ClusterIDForTenant(evt.ClusterID, evt.TenantID),
 		"err", logsafe.Error(err, evt.TenantID, evt.ClusterID, evt.APIKeySubject),
 	)
 }

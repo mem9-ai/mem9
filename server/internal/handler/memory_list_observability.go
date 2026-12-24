@@ -24,6 +24,7 @@ type memoryListObservation struct {
 	mu                    sync.Mutex
 	logger                *slog.Logger
 	clusterID             string
+	tenantID              string
 	mode                  string
 	memoryType            string
 	scanAll               bool
@@ -66,13 +67,14 @@ func newMemoryListObservation(
 	if logger == nil {
 		logger = slog.Default()
 	}
-	clusterID := ""
+	clusterID, tenantID := "", ""
 	if auth != nil {
-		clusterID = auth.ClusterID
+		clusterID, tenantID = auth.ClusterID, auth.TenantID
 	}
 	return &memoryListObservation{
 		logger:               logger,
 		clusterID:            clusterID,
+		tenantID:             tenantID,
 		mode:                 memoryListMode(auth, filter, contentKeywordSearch),
 		memoryType:           memoryListTypeLabel(filter.MemoryType),
 		scanAll:              filter.ScanAll,
@@ -280,7 +282,7 @@ func (o *memoryListObservation) finish(ctx context.Context, err error, returned,
 		cancelCause = "server_budget_exhausted"
 	}
 	attrs := []slog.Attr{
-		slog.String("cluster_id", logsafe.ClusterID(o.clusterID)),
+		slog.String("cluster_id", logsafe.ClusterIDForTenant(o.clusterID, o.tenantID)),
 		slog.String("mode", o.mode),
 		slog.String("memory_type", o.memoryType),
 		slog.Bool("scan_all", o.scanAll),

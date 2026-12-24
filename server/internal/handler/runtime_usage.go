@@ -26,6 +26,7 @@ const (
 type runtimeUsageErrorDetails struct {
 	stage       string
 	clusterID   string
+	tenantID    string
 	meter       string
 	operationID string
 }
@@ -174,6 +175,7 @@ func runtimeUsageReserveErrorDetails(auth *domain.AuthInfo, meter string) runtim
 	return runtimeUsageErrorDetails{
 		stage:     runtimeUsageStageReserve,
 		clusterID: subjectFromAuth(auth).ClusterID,
+		tenantID:  subjectFromAuth(auth).TenantID,
 		meter:     meter,
 	}
 }
@@ -184,6 +186,7 @@ func runtimeUsageFinalizeErrorDetails(lease *runtimeusage.OperationLease) runtim
 		return details
 	}
 	details.clusterID = lease.Subject.ClusterID
+	details.tenantID = lease.Subject.TenantID
 	details.meter = lease.Meter
 	details.operationID = lease.OperationID
 	return details
@@ -252,7 +255,7 @@ func (s *Server) logRuntimeUsageError(ctx context.Context, err error, details ru
 		"err", logsafe.Error(err, details.clusterID),
 	}
 	if details.clusterID != "" {
-		attrs = append(attrs, "cluster_id", logsafe.ClusterID(details.clusterID))
+		attrs = append(attrs, "cluster_id", logsafe.ClusterIDForTenant(details.clusterID, details.tenantID))
 	}
 	if details.meter != "" {
 		attrs = append(attrs, "meter", details.meter)
