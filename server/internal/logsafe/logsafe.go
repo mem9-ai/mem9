@@ -22,11 +22,22 @@ func TenantID(id string) string {
 
 // ClusterID masks UUIDs because TiDB Zero uses the same UUID as its API key.
 // Other providers use separate cluster identifiers that remain useful in logs.
+// Prefer ClusterIDForTenant wherever the tenant ID is known.
 func ClusterID(id string) string {
 	if uuid.Validate(id) == nil {
 		return TenantID(id)
 	}
 	return id
+}
+
+// ClusterIDForTenant also masks a cluster ID of any format that equals the
+// tenant ID, because the tenant ID is a valid API key. Use it for metric labels
+// as well as logs.
+func ClusterIDForTenant(id, tenantID string) string {
+	if id == tenantID {
+		return TenantID(id)
+	}
+	return ClusterID(id)
 }
 
 // Error removes known credentials from diagnostic text without changing the

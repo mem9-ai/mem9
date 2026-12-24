@@ -285,7 +285,7 @@ func (s *TenantService) Provision(ctx context.Context, req ProvisionRequest) (*P
 		metrics.ProvisionTotal.WithLabelValues("error").Inc()
 		s.logger.Error("orphaned cluster: tenants.Create failed",
 			"tenant_id", logsafe.TenantID(info.ID),
-			"cluster_id", logsafe.ClusterID(info.ClusterID),
+			"cluster_id", logsafe.ClusterIDForTenant(info.ClusterID, info.ID),
 			"provider", providerType,
 			"err", logsafe.Error(err, info.ID, info.ClusterID))
 		s.logProvisionFailure(ctx, tenantID, req, err)

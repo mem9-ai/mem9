@@ -175,7 +175,7 @@ func (w *Worker) markUnknown(ctx context.Context, row outboxRow, reason string) 
 	w.logger.ErrorContext(ctx, "manual_reconciliation_required: runtime usage outbox unknown",
 		"operation_id", row.OperationID,
 		"tenant_id", logsafe.TenantID(row.TenantID),
-		"cluster_id", logsafe.ClusterID(row.ClusterID),
+		"cluster_id", logsafe.ClusterIDForTenant(row.ClusterID, row.TenantID),
 		"phase", row.Phase,
 		"reason", reason,
 	)
@@ -204,7 +204,7 @@ func (w *Worker) markTerminal(ctx context.Context, row outboxRow, err error) {
 	w.logger.ErrorContext(ctx, "manual_reconciliation_required: runtime usage outbox terminal failed",
 		"operation_id", row.OperationID,
 		"tenant_id", logsafe.TenantID(row.TenantID),
-		"cluster_id", logsafe.ClusterID(row.ClusterID),
+		"cluster_id", logsafe.ClusterIDForTenant(row.ClusterID, row.TenantID),
 		"step", row.Step,
 		"phase", row.Phase,
 		"err", logsafe.Error(err, row.TenantID, row.ClusterID),

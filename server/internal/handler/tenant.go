@@ -150,7 +150,7 @@ func (s *Server) resolveAPIKeyStatus(w http.ResponseWriter, r *http.Request) (ap
 	}
 	logger.InfoContext(r.Context(), "api key status resolved",
 		"auth_mode", "api_key",
-		"cluster_id", logsafe.ClusterID(statusResult.ClusterID),
+		"cluster_id", logsafe.ClusterIDForTenant(statusResult.ClusterID, statusResult.TenantID),
 		"api_key_status", statusResult.Status,
 	)
 	return apiKeyStatusResolution{Status: statusResult.Status, Auth: auth}, true

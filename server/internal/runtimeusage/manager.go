@@ -119,7 +119,7 @@ func (m *manager) RuntimeState(ctx context.Context, subject Subject) (RuntimeSta
 	if err != nil {
 		m.logger.WarnContext(ctx, "runtime usage state provider unavailable",
 			"tenant_id", logsafe.TenantID(subject.TenantID),
-			"cluster_id", logsafe.ClusterID(subject.ClusterID),
+			"cluster_id", logsafe.ClusterIDForTenant(subject.ClusterID, subject.TenantID),
 			"err", logsafe.Error(err, subject.TenantID, subject.ClusterID, subject.APIKeySubject),
 		)
 		return RuntimeStateProviderUnavailable(subject.APIKeyStatus), nil
@@ -319,7 +319,7 @@ func (m *manager) reserve(ctx context.Context, subject Subject, meter string, un
 		m.logger.WarnContext(ctx, "runtime usage reserve failed open",
 			"operation_id", operationID,
 			"tenant_id", logsafe.TenantID(subject.TenantID),
-			"cluster_id", logsafe.ClusterID(subject.ClusterID),
+			"cluster_id", logsafe.ClusterIDForTenant(subject.ClusterID, subject.TenantID),
 			"meter", meter,
 			"err", logsafe.Error(err, subject.TenantID, subject.ClusterID, subject.APIKeySubject),
 		)
@@ -370,7 +370,7 @@ func (m *manager) release(ctx context.Context, lease *OperationLease, reason str
 			m.logger.WarnContext(ctx, "runtime usage release pending outbox failed",
 				"operation_id", lease.OperationID,
 				"tenant_id", logsafe.TenantID(lease.Subject.TenantID),
-				"cluster_id", logsafe.ClusterID(lease.Subject.ClusterID),
+				"cluster_id", logsafe.ClusterIDForTenant(lease.Subject.ClusterID, lease.Subject.TenantID),
 				"err", logsafe.Error(err, lease.Subject.TenantID, lease.Subject.ClusterID, lease.Subject.APIKeySubject),
 			)
 		}
@@ -383,7 +383,7 @@ func (m *manager) release(ctx context.Context, lease *OperationLease, reason str
 		m.logger.WarnContext(ctx, "runtime usage release failed",
 			"operation_id", lease.OperationID,
 			"tenant_id", logsafe.TenantID(lease.Subject.TenantID),
-			"cluster_id", logsafe.ClusterID(lease.Subject.ClusterID),
+			"cluster_id", logsafe.ClusterIDForTenant(lease.Subject.ClusterID, lease.Subject.TenantID),
 			"err", logsafe.Error(err, lease.Subject.TenantID, lease.Subject.ClusterID, lease.Subject.APIKeySubject),
 		)
 		return
@@ -393,7 +393,7 @@ func (m *manager) release(ctx context.Context, lease *OperationLease, reason str
 			m.logger.WarnContext(ctx, "runtime usage release done outbox failed",
 				"operation_id", lease.OperationID,
 				"tenant_id", logsafe.TenantID(lease.Subject.TenantID),
-				"cluster_id", logsafe.ClusterID(lease.Subject.ClusterID),
+				"cluster_id", logsafe.ClusterIDForTenant(lease.Subject.ClusterID, lease.Subject.TenantID),
 				"err", logsafe.Error(err, lease.Subject.TenantID, lease.Subject.ClusterID, lease.Subject.APIKeySubject),
 			)
 		}
@@ -439,7 +439,7 @@ func (m *manager) commitReservationWithoutOutbox(ctx context.Context, lease *Ope
 		m.logger.ErrorContext(ctx, "manual_reconciliation_required: runtime usage commit failed after outbox failure",
 			"operation_id", lease.OperationID,
 			"tenant_id", logsafe.TenantID(lease.Subject.TenantID),
-			"cluster_id", logsafe.ClusterID(lease.Subject.ClusterID),
+			"cluster_id", logsafe.ClusterIDForTenant(lease.Subject.ClusterID, lease.Subject.TenantID),
 			"outbox_err", logsafe.Error(outboxErr, lease.Subject.TenantID, lease.Subject.ClusterID, lease.Subject.APIKeySubject),
 			"err", logsafe.Error(err, lease.Subject.TenantID, lease.Subject.ClusterID, lease.Subject.APIKeySubject),
 		)
@@ -458,7 +458,7 @@ func (m *manager) markDoneBestEffort(ctx context.Context, lease *OperationLease,
 		m.logger.WarnContext(ctx, "runtime usage outbox done update failed after direct finalization",
 			"operation_id", lease.OperationID,
 			"tenant_id", logsafe.TenantID(lease.Subject.TenantID),
-			"cluster_id", logsafe.ClusterID(lease.Subject.ClusterID),
+			"cluster_id", logsafe.ClusterIDForTenant(lease.Subject.ClusterID, lease.Subject.TenantID),
 			"err", logsafe.Error(err, lease.Subject.TenantID, lease.Subject.ClusterID, lease.Subject.APIKeySubject),
 		)
 	}
@@ -473,7 +473,7 @@ func (m *manager) storeCommitPending(ctx context.Context, lease *OperationLease,
 		m.logger.ErrorContext(ctx, "manual_reconciliation_required: runtime usage commit pending outbox failed",
 			"operation_id", lease.OperationID,
 			"tenant_id", logsafe.TenantID(lease.Subject.TenantID),
-			"cluster_id", logsafe.ClusterID(lease.Subject.ClusterID),
+			"cluster_id", logsafe.ClusterIDForTenant(lease.Subject.ClusterID, lease.Subject.TenantID),
 			"err", logsafe.Error(err, lease.Subject.TenantID, lease.Subject.ClusterID, lease.Subject.APIKeySubject),
 		)
 		return err

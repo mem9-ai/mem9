@@ -538,7 +538,7 @@ func (s *Server) ingestMessages(ctx context.Context, auth *domain.AuthInfo, svc 
 		bulkCreateStart := time.Now()
 		if err := svc.session.BulkCreate(ctx, auth.AgentName, req); err != nil {
 			slog.Error("session raw save failed",
-				"cluster_id", logsafe.ClusterID(auth.ClusterID), "session", req.SessionID, "err", logsafe.Error(err, auth.ClusterID))
+				"cluster_id", logsafe.ClusterIDForTenant(auth.ClusterID, auth.TenantID), "session", req.SessionID, "err", logsafe.Error(err, auth.ClusterID))
 		}
 		bulkCreateDuration = time.Since(bulkCreateStart)
 	}
@@ -573,7 +573,7 @@ func (s *Server) ingestMessages(ctx context.Context, auth *domain.AuthInfo, svc 
 				hash := service.SessionContentHash(req.SessionID, msg.Role, msg.Content, msg.Seq)
 				if err := svc.session.PatchTags(ctx, req.AppID, req.SessionID, hash, tags); err != nil {
 					slog.Warn("session tag patch failed",
-						"cluster_id", logsafe.ClusterID(auth.ClusterID), "session", req.SessionID, "err", logsafe.Error(err, auth.ClusterID))
+						"cluster_id", logsafe.ClusterIDForTenant(auth.ClusterID, auth.TenantID), "session", req.SessionID, "err", logsafe.Error(err, auth.ClusterID))
 				}
 			}
 		}()
@@ -1985,7 +1985,7 @@ func (s *Server) refreshWriteMetrics(auth *domain.AuthInfo, svc resolvedSvc, wri
 	}
 
 	if written > 0 {
-		metrics.MemoryChangesTotal.WithLabelValues(clusterID).Add(float64(written))
+		metrics.MemoryChangesTotal.WithLabelValues(logsafe.ClusterIDForTenant(clusterID, auth.TenantID)).Add(float64(written))
 	}
 
 	if s.activity == nil || auth.TenantID == "" {
@@ -1993,7 +1993,7 @@ func (s *Server) refreshWriteMetrics(auth *domain.AuthInfo, svc resolvedSvc, wri
 		if logger == nil {
 			logger = slog.Default()
 		}
-		logger.Warn("refreshWriteMetrics: activity tracker unavailable", "tenant_id", logsafe.TenantID(auth.TenantID), "cluster_id", logsafe.ClusterID(clusterID))
+		logger.Warn("refreshWriteMetrics: activity tracker unavailable", "tenant_id", logsafe.TenantID(auth.TenantID), "cluster_id", logsafe.ClusterIDForTenant(clusterID, auth.TenantID))
 		return
 	}
 
@@ -2004,7 +2004,7 @@ func (s *Server) refreshWriteMetrics(auth *domain.AuthInfo, svc resolvedSvc, wri
 		if logger == nil {
 			logger = slog.Default()
 		}
-		logger.Warn("refreshWriteMetrics: count stats failed", "tenant_id", logsafe.TenantID(auth.TenantID), "cluster_id", logsafe.ClusterID(clusterID), "err", logsafe.Error(err, auth.TenantID, clusterID))
+		logger.Warn("refreshWriteMetrics: count stats failed", "tenant_id", logsafe.TenantID(auth.TenantID), "cluster_id", logsafe.ClusterIDForTenant(clusterID, auth.TenantID), "err", logsafe.Error(err, auth.TenantID, clusterID))
 		s.activity.RecordMemoryActivity(auth.TenantID, observedAt)
 		return
 	}

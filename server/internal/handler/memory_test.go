@@ -21,9 +21,11 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/qiffang/mnemos/server/internal/domain"
 	"github.com/qiffang/mnemos/server/internal/llm"
+	"github.com/qiffang/mnemos/server/internal/logsafe"
 	"github.com/qiffang/mnemos/server/internal/metering"
 	"github.com/qiffang/mnemos/server/internal/metrics"
 	"github.com/qiffang/mnemos/server/internal/middleware"
@@ -2602,6 +2604,37 @@ func TestRefreshWriteMetricsRecordsMemoryStats(t *testing.T) {
 	activityRepo.mu.Unlock()
 	if upsertCalls != 1 || touchCalls != 0 || statsTotal != 42 || statsLast7d != 7 {
 		t.Fatalf("activity = upsert:%d touch:%d stats:%d/%d, want 1/0/42/7", upsertCalls, touchCalls, statsTotal, statsLast7d)
+	}
+}
+
+func TestRefreshWriteMetricsMasksCredentialClusterID(t *testing.T) {
+	tests := []struct {
+		name      string
+		tenantID  string
+		clusterID string
+		wantLabel string
+	}{
+		{"separate cluster", "tenant-metric", "10007001", "10007001"},
+		{"cluster is the tenant key", "10007002", "10007002", logsafe.TenantID("10007002")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			memRepo := &testMemoryRepo{}
+			srv := newTestServer(memRepo, &testSessionRepo{})
+			svc := resolvedSvc{memory: service.NewMemoryService(memRepo, nil, nil, "", service.ModeSmart)}
+
+			srv.refreshWriteMetrics(&domain.AuthInfo{TenantID: tt.tenantID, ClusterID: tt.clusterID}, svc, 3)
+
+			rr := httptest.NewRecorder()
+			promhttp.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			body := rr.Body.String()
+			if want := `mnemo_memory_changes_total{cluster_id="` + tt.wantLabel + `"} `; !strings.Contains(body, want) {
+				t.Fatalf("metrics output is missing %s", want)
+			}
+			if tt.wantLabel != tt.clusterID && strings.Contains(body, tt.clusterID) {
+				t.Fatal("metrics output contains the tenant key")
+			}
+		})
 	}
 }
 

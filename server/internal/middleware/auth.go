@@ -165,7 +165,7 @@ func resolveSpaceChainAuthNodes(
 					"chain_id", chainID,
 					"node_position", node.Position,
 					"tenant_id", logsafe.TenantID(t.ID),
-					"cluster_id", logsafe.ClusterID(t.ClusterID),
+					"cluster_id", logsafe.ClusterIDForTenant(t.ClusterID, t.ID),
 					"duration_ms", poolDuration.Milliseconds(),
 					"classified_reason", classifyConnError(clusterBlacklist, t.ClusterID, err),
 					"err", logsafe.Error(err, t.ID, t.ClusterID))
@@ -289,28 +289,28 @@ func ResolveTenant(
 							currentLimit, err := adjuster.GetSpendLimit(ctx, cid)
 							if err != nil {
 								slog.ErrorContext(ctx, "auto spend limit: get current limit failed",
-									"cluster_id", logsafe.ClusterID(cid), "err", logsafe.Error(err, cid))
+									"cluster_id", logsafe.ClusterIDForTenant(cid, t.ID), "err", logsafe.Error(err, cid))
 								return
 							}
 							newLimit := min(currentLimit+cfg.Increment, cfg.Max)
 							if newLimit <= currentLimit {
 								slog.InfoContext(ctx, "auto spend limit: already at max cap",
-									"cluster_id", logsafe.ClusterID(cid), "current", currentLimit, "max", cfg.Max)
+									"cluster_id", logsafe.ClusterIDForTenant(cid, t.ID), "current", currentLimit, "max", cfg.Max)
 								return
 							}
 							if err := adjuster.IncreaseSpendLimit(ctx, cid, newLimit); err != nil {
 								slog.ErrorContext(ctx, "auto spend limit: PATCH failed",
-									"cluster_id", logsafe.ClusterID(cid), "from_amount", currentLimit, "to_amount", newLimit, "err", logsafe.Error(err, cid))
+									"cluster_id", logsafe.ClusterIDForTenant(cid, t.ID), "from_amount", currentLimit, "to_amount", newLimit, "err", logsafe.Error(err, cid))
 								return
 							}
 							succeeded = true
 							cool.RecordSuccess(cid)
 							slog.InfoContext(ctx, "auto spend limit: increased",
-								"cluster_id", logsafe.ClusterID(cid), "from_amount", currentLimit, "to_amount", newLimit)
+								"cluster_id", logsafe.ClusterIDForTenant(cid, t.ID), "from_amount", currentLimit, "to_amount", newLimit)
 						}()
 					}
 				}
-				slog.ErrorContext(r.Context(), "cannot connect to tenant database", "cluster_id", logsafe.ClusterID(t.ClusterID), "duration_ms", poolDuration.Milliseconds(), "classified_reason", classifyConnError(clusterBlacklist, t.ClusterID, err), "err", logsafe.Error(err, t.ClusterID))
+				slog.ErrorContext(r.Context(), "cannot connect to tenant database", "cluster_id", logsafe.ClusterIDForTenant(t.ClusterID, t.ID), "duration_ms", poolDuration.Milliseconds(), "classified_reason", classifyConnError(clusterBlacklist, t.ClusterID, err), "err", logsafe.Error(err, t.ClusterID))
 				if errors.Is(err, domain.ErrSchemaIncompatible) {
 					writeError(w, http.StatusConflict, err.Error())
 					return
@@ -324,7 +324,7 @@ func ResolveTenant(
 			}
 			slog.InfoContext(r.Context(), "tenant auth resolved",
 				"auth_mode", "path_tenant",
-				"cluster_id", logsafe.ClusterID(t.ClusterID),
+				"cluster_id", logsafe.ClusterIDForTenant(t.ClusterID, t.ID),
 				"tenant_lookup_ms", lookupDuration.Milliseconds(),
 				"decrypt_ms", decryptDuration.Milliseconds(),
 				"pool_get_ms", poolDuration.Milliseconds(),
@@ -485,28 +485,28 @@ func ResolveApiKey(
 							currentLimit, err := adjuster.GetSpendLimit(ctx, cid)
 							if err != nil {
 								slog.ErrorContext(ctx, "auto spend limit: get current limit failed",
-									"cluster_id", logsafe.ClusterID(cid), "err", logsafe.Error(err, cid))
+									"cluster_id", logsafe.ClusterIDForTenant(cid, t.ID), "err", logsafe.Error(err, cid))
 								return
 							}
 							newLimit := min(currentLimit+cfg.Increment, cfg.Max)
 							if newLimit <= currentLimit {
 								slog.InfoContext(ctx, "auto spend limit: already at max cap",
-									"cluster_id", logsafe.ClusterID(cid), "current", currentLimit, "max", cfg.Max)
+									"cluster_id", logsafe.ClusterIDForTenant(cid, t.ID), "current", currentLimit, "max", cfg.Max)
 								return
 							}
 							if err := adjuster.IncreaseSpendLimit(ctx, cid, newLimit); err != nil {
 								slog.ErrorContext(ctx, "auto spend limit: PATCH failed",
-									"cluster_id", logsafe.ClusterID(cid), "from_amount", currentLimit, "to_amount", newLimit, "err", logsafe.Error(err, cid))
+									"cluster_id", logsafe.ClusterIDForTenant(cid, t.ID), "from_amount", currentLimit, "to_amount", newLimit, "err", logsafe.Error(err, cid))
 								return
 							}
 							succeeded = true
 							cool.RecordSuccess(cid)
 							slog.InfoContext(ctx, "auto spend limit: increased",
-								"cluster_id", logsafe.ClusterID(cid), "from_amount", currentLimit, "to_amount", newLimit)
+								"cluster_id", logsafe.ClusterIDForTenant(cid, t.ID), "from_amount", currentLimit, "to_amount", newLimit)
 						}()
 					}
 				}
-				slog.ErrorContext(r.Context(), "cannot connect to tenant database", "cluster_id", logsafe.ClusterID(t.ClusterID), "duration_ms", poolDuration.Milliseconds(), "classified_reason", classifyConnError(clusterBlacklist, t.ClusterID, err), "err", logsafe.Error(err, t.ClusterID))
+				slog.ErrorContext(r.Context(), "cannot connect to tenant database", "cluster_id", logsafe.ClusterIDForTenant(t.ClusterID, t.ID), "duration_ms", poolDuration.Milliseconds(), "classified_reason", classifyConnError(clusterBlacklist, t.ClusterID, err), "err", logsafe.Error(err, t.ClusterID))
 				if errors.Is(err, domain.ErrSchemaIncompatible) {
 					writeError(w, http.StatusConflict, err.Error())
 					return
@@ -520,7 +520,7 @@ func ResolveApiKey(
 			}
 			slog.InfoContext(r.Context(), "tenant auth resolved",
 				"auth_mode", "api_key",
-				"cluster_id", logsafe.ClusterID(t.ClusterID),
+				"cluster_id", logsafe.ClusterIDForTenant(t.ClusterID, t.ID),
 				"tenant_lookup_ms", lookupDuration.Milliseconds(),
 				"decrypt_ms", decryptDuration.Milliseconds(),
 				"pool_get_ms", poolDuration.Milliseconds(),

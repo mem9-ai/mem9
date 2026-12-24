@@ -249,7 +249,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 		return w.requeueTask(ctx, task, fmt.Errorf("ensure runtime schema: %w", err), logger)
 	}
 
-	memRepo := repository.NewMemoryRepo(w.pool.Backend(), db, w.autoModel, w.ftsEnabled, tenantInfo.ClusterID)
+	memRepo := repository.NewMemoryRepo(w.pool.Backend(), db, w.autoModel, w.ftsEnabled, logsafe.ClusterIDForTenant(tenantInfo.ClusterID, tenantInfo.ID))
 	ingestSvc := NewIngestService(memRepo, w.llmClient, w.embedder, w.autoModel, w.mode, w.ingestOpts...)
 
 	data, err := os.ReadFile(task.FilePath)
@@ -416,7 +416,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 			if clusterID == "" {
 				clusterID = "default"
 			}
-			metrics.MemoryChangesTotal.WithLabelValues(clusterID).Add(float64(len(memories)))
+			metrics.MemoryChangesTotal.WithLabelValues(logsafe.ClusterIDForTenant(clusterID, tenantInfo.ID)).Add(float64(len(memories)))
 			if batchIdx == totalBatches-1 {
 				w.recordMemoryStats(taskCtx, task.TenantID, memRepo)
 			} else {

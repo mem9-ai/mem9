@@ -167,14 +167,16 @@ type tenantSvcKey string
 
 // resolveServices returns the correct services for a request.
 func (s *Server) resolveServices(auth *domain.AuthInfo) resolvedSvc {
+	// Repositories only use the cluster ID in diagnostics.
+	clusterLabel := logsafe.ClusterIDForTenant(auth.ClusterID, auth.TenantID)
 	if auth.TenantID == "" {
 		key := tenantSvcKey(fmt.Sprintf("db-%p", auth.TenantDB))
 		if cached, ok := s.svcCache.Load(key); ok {
 			return cached.(resolvedSvc)
 		}
 		schemaReady := s.ensureTenantRuntimeSchema(auth)
-		memRepo := repository.NewMemoryRepo(s.dbBackend, auth.TenantDB, s.autoModel, s.ftsEnabled, auth.ClusterID)
-		sessRepo := repository.NewSessionRepo(s.dbBackend, auth.TenantDB, s.autoModel, s.ftsEnabled, auth.ClusterID)
+		memRepo := repository.NewMemoryRepo(s.dbBackend, auth.TenantDB, s.autoModel, s.ftsEnabled, clusterLabel)
+		sessRepo := repository.NewSessionRepo(s.dbBackend, auth.TenantDB, s.autoModel, s.ftsEnabled, clusterLabel)
 		ingestOption := service.WithAssistantFactExtraction(s.includeAssistantFacts)
 		svc := resolvedSvc{
 			memory:  service.NewMemoryService(memRepo, s.llmClient, s.embedder, s.autoModel, s.ingestMode, ingestOption),
@@ -192,8 +194,8 @@ func (s *Server) resolveServices(auth *domain.AuthInfo) resolvedSvc {
 		return cached.(resolvedSvc)
 	}
 	schemaReady := s.ensureTenantRuntimeSchema(auth)
-	memRepo := repository.NewMemoryRepo(s.dbBackend, auth.TenantDB, s.autoModel, s.ftsEnabled, auth.ClusterID)
-	sessRepo := repository.NewSessionRepo(s.dbBackend, auth.TenantDB, s.autoModel, s.ftsEnabled, auth.ClusterID)
+	memRepo := repository.NewMemoryRepo(s.dbBackend, auth.TenantDB, s.autoModel, s.ftsEnabled, clusterLabel)
+	sessRepo := repository.NewSessionRepo(s.dbBackend, auth.TenantDB, s.autoModel, s.ftsEnabled, clusterLabel)
 	ingestOption := service.WithAssistantFactExtraction(s.includeAssistantFacts)
 	svc := resolvedSvc{
 		memory:  service.NewMemoryService(memRepo, s.llmClient, s.embedder, s.autoModel, s.ingestMode, ingestOption),
@@ -219,7 +221,7 @@ func (s *Server) ensureTenantRuntimeSchema(auth *domain.AuthInfo) bool {
 			logger = slog.Default()
 		}
 		logger.Warn("runtime schema ensure failed",
-			"cluster_id", logsafe.ClusterID(auth.ClusterID),
+			"cluster_id", logsafe.ClusterIDForTenant(auth.ClusterID, auth.TenantID),
 			"tenant", logsafe.TenantID(auth.TenantID),
 			"err", logsafe.Error(err, auth.TenantID, auth.ClusterID, auth.APIKeySubject))
 		return false
@@ -384,7 +386,7 @@ func (s *Server) handleError(ctx context.Context, w http.ResponseWriter, err err
 			"err", diagnosticError,
 		}
 		if auth := middleware.AuthFromContext(ctx); auth != nil && auth.ClusterID != "" {
-			attrs = append(attrs, "cluster_id", logsafe.ClusterID(auth.ClusterID))
+			attrs = append(attrs, "cluster_id", logsafe.ClusterIDForTenant(auth.ClusterID, auth.TenantID))
 		}
 		s.logger.ErrorContext(ctx, "request deadline exceeded", attrs...)
 		return respond(w, http.StatusGatewayTimeout, recallServerDeadlinePayload())
@@ -441,7 +443,7 @@ func (s *Server) handleError(ctx context.Context, w http.ResponseWriter, err err
 			attrs = append(attrs, slog.Int("http_status", statusClientClosedRequest))
 		}
 		if auth := middleware.AuthFromContext(ctx); auth != nil && auth.ClusterID != "" {
-			attrs = append(attrs, slog.String("cluster_id", logsafe.ClusterID(auth.ClusterID)))
+			attrs = append(attrs, slog.String("cluster_id", logsafe.ClusterIDForTenant(auth.ClusterID, auth.TenantID)))
 		}
 		s.logger.LogAttrs(ctx, logLevel, logMessage, attrs...)
 		return respondError(w, status, responseMessage)

@@ -292,7 +292,7 @@ func (w *transportWriter) flushAll(ctx context.Context) {
 			w.logger.Warn("metering: flush failed, dropping batch",
 				"category", key.Category,
 				"tenant_id", logsafe.TenantID(key.TenantID),
-				"cluster_id", logsafe.ClusterID(key.ClusterID),
+				"cluster_id", logsafe.ClusterIDForTenant(key.ClusterID, key.TenantID),
 				"ts_minute", key.TsMinute,
 				"records", len(records),
 				"err", logsafe.Error(err, key.TenantID, key.ClusterID),
