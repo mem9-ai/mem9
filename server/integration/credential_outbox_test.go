@@ -31,6 +31,7 @@ func testReferenceOutbox(t *testing.T, ctx context.Context, db *sql.DB, writer, 
 	t.Helper()
 	outbox := runtimeusage.NewSQLStore(db, "tidb").WithCredentials(writer)
 	must(t, outbox.EnsureSchema(ctx))
+	testMeteringRetry(t, ctx, db, outbox, space)
 	legacy.ClusterID = legacy.TenantID // Historical Zero cluster IDs can be keys.
 	ids := []string{uuid.NewString(), uuid.NewString(), uuid.NewString()}
 	subjects := []runtimeusage.Subject{space, legacy, chain}
@@ -127,5 +128,31 @@ func testReferenceOutbox(t *testing.T, ctx context.Context, db *sql.DB, writer, 
 		slog.New(slog.NewJSONHandler(&logs, nil))))
 	if !strings.Contains(logs.String(), logsafe.TenantID(space.APIKeySubject)) || strings.Contains(logs.String(), space.APIKeySubject) {
 		t.Fatal("inspection must resolve references and print fingerprints only")
+	}
+}
+
+func testMeteringRetry(t *testing.T, ctx context.Context, db *sql.DB, store *runtimeusage.SQLStore, space runtimeusage.Subject) {
+	t.Helper()
+	lease := &runtimeusage.OperationLease{OperationID: uuid.NewString(), Subject: space, Meter: runtimeusage.MeterMemoryRecallRequests, Units: 1}
+	event := runtimeusage.MeteringEvent{EventType: runtimeusage.EventTypeMemoryRecall, Meter: lease.Meter, Units: 1, OccurredAt: time.Now()}
+	must(t, store.StoreCommitPending(ctx, lease, event))
+	defer exec(t, ctx, db, "DELETE FROM runtime_usage_outbox WHERE operation_id=?", lease.OperationID)
+
+	evt := metering.Event{
+		OperationID: lease.OperationID, TenantID: space.TenantID, APIKeySubject: space.APIKeySubject, CredentialID: space.CredentialID,
+		EventType: event.EventType, Meter: event.Meter, Units: event.Units, OccurredAt: event.OccurredAt,
+	}
+	hash := strings.Repeat("a", 64)
+	must(t, store.UpsertMeteringPending(ctx, evt, nil, hash))
+	must(t, store.UpsertMeteringPending(ctx, evt, nil, hash))
+
+	evt.Units++
+	if err := store.UpsertMeteringPending(ctx, evt, nil, strings.Repeat("b", 64)); err == nil || !strings.Contains(err.Error(), "payload hash conflict") {
+		t.Fatalf("changed metering event should conflict, got %v", err)
+	}
+	var storedHash, status string
+	must(t, db.QueryRowContext(ctx, "SELECT payload_hash, status FROM runtime_usage_outbox WHERE operation_id=?", lease.OperationID).Scan(&storedHash, &status))
+	if storedHash != hash || status != "terminal_failed" {
+		t.Fatal("conflict must retain the original metering hash and stop retries")
 	}
 }

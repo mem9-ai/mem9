@@ -421,8 +421,9 @@ ON DUPLICATE KEY UPDATE
   cluster_id = IF(step = 'submit_metering_event' AND payload_hash <> VALUES(payload_hash), cluster_id, VALUES(cluster_id)),
   subject_version = IF(step = 'submit_metering_event' AND payload_hash <> VALUES(payload_hash), subject_version, VALUES(subject_version)),
   payload_json = IF(step = 'submit_metering_event' AND payload_hash <> VALUES(payload_hash), payload_json, VALUES(payload_json)),
-  step = IF(step = 'submit_metering_event' AND payload_hash <> VALUES(payload_hash), step, VALUES(step)),
   payload_hash = IF(step = 'submit_metering_event' AND payload_hash <> VALUES(payload_hash), payload_hash, VALUES(payload_hash)),
+  /* TiDB evaluates assignments left to right. The hash check needs the original step. */
+  step = VALUES(step),
   updated_at = CURRENT_TIMESTAMP`
 }
 
