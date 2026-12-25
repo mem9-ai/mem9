@@ -38,7 +38,7 @@ Each event is stored once in `webhook_events` and faned out to enabled matching 
 }
 ```
 
-`scope.tenant_id` is the Space key. It appears only on Space-scoped events. Chain-scoped events (`"type": "chain"`) carry `chain_id` and never a Space key, anywhere in the envelope or in `data`.
+`scope.tenant_id` identifies the Space on Space-scoped events. New Spaces provisioned in independent mode use an internal ID. Treat older IDs as sensitive because they can still be valid Space keys. Chain-scoped events (`"type": "chain"`) carry `chain_id` and never a Space key, anywhere in the envelope or in `data`.
 
 ### memory.added
 
@@ -76,7 +76,7 @@ Payload:
 
 Emitted after a single or batch delete succeeds.
 
-A delete through a Space Chain produces two events with the same `deleted_at`: one for the Space scope and one for the chain scope. Only the Space-scoped payload carries `tenant_id` (the Space key, which its own subscribers already own).
+A delete through a Space Chain produces two events with the same `deleted_at`: one for the Space scope and one for the chain scope. Only the Space-scoped payload carries `tenant_id`, the same identifier as `scope.tenant_id`.
 
 Space-scoped payload:
 
@@ -235,7 +235,7 @@ Default backoff:
 
 ## Space And Space Chain Boundaries
 
-Space webhooks are bound to a tenant/Space API key and only observe that Space. Space Chain webhooks are bound to a chain management key and observe chain-scope events. When a chain write creates a memory in a target Space, mem9 emits the target Space `memory.added` event and the chain `memory.added` event. Routing-specific metadata is emitted separately as `space_chain.fact_routed`.
+Space webhooks are bound to a tenant and only observe that Space. Space Chain webhooks are bound to a chain management key and observe chain-scope events. When a chain write creates a memory in a target Space, mem9 emits the target Space `memory.added` event and the chain `memory.added` event. Routing-specific metadata is emitted separately as `space_chain.fact_routed`.
 
 ## Console Integration
 

@@ -297,7 +297,7 @@ func main() {
 	if utmRepo != nil {
 		tenantSvc.WithUTMRepo(utmRepo)
 	}
-	spaceChainSvc := service.NewSpaceChainService(spaceChainRepo)
+	spaceChainSvc := service.NewSpaceChainService(spaceChainRepo).WithCredentials(credentialStore)
 	logger.Info("space chain create gate", "required", cfg.SpaceChainCreateSecretRequired, "secret_configured", cfg.SpaceChainCreateSecret != "")
 
 	// Middleware.

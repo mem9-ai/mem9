@@ -54,8 +54,8 @@ func (s *Server) enqueueMemoryDeletedWebhook(ctx context.Context, auth *domain.A
 		return
 	}
 	deletedAt := time.Now().UTC()
-	// The Space subscriber owns its Space key and keeps seeing it. The chain
-	// subscriber gets a separate payload that never carries a Space key.
+	// Only Space subscribers receive the tenant ID. It can still be a
+	// credential on legacy Spaces.
 	s.enqueueWebhook(ctx, webhookScopeForAuth(auth, source), webhook.EventMemoryDeleted, map[string]any{
 		"memory": map[string]any{
 			"id":               memoryID,

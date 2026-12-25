@@ -3,11 +3,11 @@
 # Smoke test for UTM attribution capture at tenant provision time.
 #
 # Tests covered:
-#   1. Provision without UTM params — 201, tenant ID returned
-#   2. Provision with all 4 UTM params — 201, tenant ID returned
-#   3. Provision with partial UTM params — 201, tenant ID returned
-#   4. Non-UTM query params are silently dropped — 201, tenant ID returned
-#   5. Empty-value UTM param is dropped — 201, tenant ID returned
+#   1. Provision without UTM params — 201, Space key returned
+#   2. Provision with all 4 UTM params — 201, Space key returned
+#   3. Provision with partial UTM params — 201, Space key returned
+#   4. Non-UTM query params are silently dropped — 201, Space key returned
+#   5. Empty-value UTM param is dropped — 201, Space key returned
 #   6. DB: no row for tenant provisioned without UTM (requires MNEMO_METADB_DSN)
 #   7. DB: all 4 UTM fields persisted for full-params tenant (requires MNEMO_METADB_DSN)
 #   8. DB: only non-empty params persisted for partial-params tenant (requires MNEMO_METADB_DSN)
@@ -22,6 +22,8 @@
 #   MNEMO_METADB_DSN="user:pass@tcp(host:4000)/test" \
 #     bash e2e/api-smoke-test-utm.sh
 #
+# With independent provisioning, set MNEMO_SPACE_CREDENTIAL_KEYRING_FILE to
+# the test server's hash_version and hmac_keys JSON. No encryption keys are needed.
 # If MNEMO_METADB_DSN is not set, tests 6-10 are skipped with a warning.
 # MNEMO_UTM_ENABLED=true must be set on the server for DB tests to pass.
 set -euo pipefail
@@ -35,10 +37,8 @@ TOTAL=0
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-CYAN='\033[0;36m'
 RESET='\033[0m'
 
-info()  { echo -e "${CYAN}  →${RESET} $*"; }
 ok()    { echo -e "${GREEN}  PASS${RESET} $*"; }
 fail()  { echo -e "${RED}  FAIL${RESET} $*"; }
 warn()  { echo -e "${YELLOW}  SKIP${RESET} $*"; }
@@ -119,9 +119,27 @@ provision() {
   curl_json -X POST "${BASE}/v1alpha1/mem9s${suffix}"
 }
 
-# extract_id <body> — extracts the tenant id field from a JSON provision response.
-extract_id() {
-  printf '%s' "$1" | python3 -c "import sys,json; print(json.load(sys.stdin).get('id',''))" 2>/dev/null || true
+# Resolve a newly provisioned Space for the optional DB checks. Legacy
+# installations can still run without a test keyring.
+extract_tenant() {
+  local key lookup tenant
+  key=$(printf '%s' "$1" | python3 -c 'import json, sys; print(json.load(sys.stdin)["id"])') || return 1
+  [[ "$key" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+  if [ -z "$METADB_DSN" ] || [ -z "${MNEMO_SPACE_CREDENTIAL_KEYRING_FILE:-}" ]; then
+    printf '%s' "$key"
+    return
+  fi
+  lookup=$(printf '%s' "$key" | python3 -c '
+import base64, hmac, json, os, sys
+with open(os.environ["MNEMO_SPACE_CREDENTIAL_KEYRING_FILE"]) as f:
+    ring = json.load(f)
+version = ring["hash_version"]
+secret = base64.b64decode(ring["hmac_keys"][version], validate=True)
+print(version.encode().hex(), hmac.digest(secret, sys.stdin.buffer.read(), "sha256").hex())
+') || return 1
+  tenant=$(db_query "SELECT tenant_id FROM space_keys WHERE hash_version=UNHEX('${lookup% *}') AND key_hash=UNHEX('${lookup#* }')" | tail -1 | tr -d '[:space:]') || return 1
+  [[ "$tenant" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+  printf '%s' "$tenant"
 }
 
 echo "========================================================"
@@ -139,12 +157,10 @@ resp=$(provision)
 code=$(http_code "$resp")
 bdy=$(body "$resp")
 check "POST /v1alpha1/mem9s (no UTM) returns 201" "$code" "201"
-TENANT_NO_UTM=$(extract_id "$bdy")
-if [ -z "$TENANT_NO_UTM" ]; then
-  fail "Could not extract tenant ID from response: $bdy"
+if ! TENANT_NO_UTM=$(extract_tenant "$bdy"); then
+  fail "Could not resolve the provisioned Space"
   exit 1
 fi
-info "Tenant (no UTM): $TENANT_NO_UTM"
 
 # ============================================================================
 # TEST 2 — Provision with all 4 UTM params
@@ -154,12 +170,10 @@ resp=$(provision "?utm_source=smoke-test&utm_medium=e2e&utm_campaign=ci-run&utm_
 code=$(http_code "$resp")
 bdy=$(body "$resp")
 check "POST /v1alpha1/mem9s?utm_source=...&utm_medium=...&utm_campaign=...&utm_content=... returns 201" "$code" "201"
-TENANT_FULL=$(extract_id "$bdy")
-if [ -z "$TENANT_FULL" ]; then
-  fail "Could not extract tenant ID from response: $bdy"
+if ! TENANT_FULL=$(extract_tenant "$bdy"); then
+  fail "Could not resolve the provisioned Space"
   exit 1
 fi
-info "Tenant (full UTM): $TENANT_FULL"
 
 # ============================================================================
 # TEST 3 — Provision with partial UTM params (source + campaign only)
@@ -169,12 +183,10 @@ resp=$(provision "?utm_source=partial-test&utm_campaign=spring-launch")
 code=$(http_code "$resp")
 bdy=$(body "$resp")
 check "POST /v1alpha1/mem9s?utm_source=...&utm_campaign=... returns 201" "$code" "201"
-TENANT_PARTIAL=$(extract_id "$bdy")
-if [ -z "$TENANT_PARTIAL" ]; then
-  fail "Could not extract tenant ID from response: $bdy"
+if ! TENANT_PARTIAL=$(extract_tenant "$bdy"); then
+  fail "Could not resolve the provisioned Space"
   exit 1
 fi
-info "Tenant (partial UTM): $TENANT_PARTIAL"
 
 # ============================================================================
 # TEST 4 — Non-UTM query params are silently dropped
@@ -184,12 +196,10 @@ resp=$(provision "?utm_source=legit&foo=bar&baz=qux")
 code=$(http_code "$resp")
 bdy=$(body "$resp")
 check "POST /v1alpha1/mem9s?utm_source=legit&foo=bar returns 201" "$code" "201"
-TENANT_FILTERED=$(extract_id "$bdy")
-if [ -z "$TENANT_FILTERED" ]; then
-  fail "Could not extract tenant ID from response: $bdy"
+if ! TENANT_FILTERED=$(extract_tenant "$bdy"); then
+  fail "Could not resolve the provisioned Space"
   exit 1
 fi
-info "Tenant (filtered params): $TENANT_FILTERED"
 
 # ============================================================================
 # TEST 5 — Empty-value UTM param is dropped (utm_medium= is ignored)
@@ -199,12 +209,10 @@ resp=$(provision "?utm_source=nonempty&utm_medium=&utm_campaign=also-set")
 code=$(http_code "$resp")
 bdy=$(body "$resp")
 check "POST /v1alpha1/mem9s?utm_source=nonempty&utm_medium=&utm_campaign=also-set returns 201" "$code" "201"
-TENANT_EMPTY_VAL=$(extract_id "$bdy")
-if [ -z "$TENANT_EMPTY_VAL" ]; then
-  fail "Could not extract tenant ID from response: $bdy"
+if ! TENANT_EMPTY_VAL=$(extract_tenant "$bdy"); then
+  fail "Could not resolve the provisioned Space"
   exit 1
 fi
-info "Tenant (empty-val UTM): $TENANT_EMPTY_VAL"
 
 # ============================================================================
 # DB VERIFICATION (tests 6-10) — requires MNEMO_METADB_DSN

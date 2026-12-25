@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/qiffang/mnemos/server/internal/credentials"
 	"github.com/qiffang/mnemos/server/internal/domain"
 	"github.com/qiffang/mnemos/server/internal/encrypt"
@@ -149,7 +151,7 @@ func (s *TenantService) ResolveAPIKeyStatus(ctx context.Context, apiKey string) 
 	return result, nil
 }
 
-// ProvisionResult is the output of Provision.
+// ProvisionResult.ID is the client API key, regardless of the tenant ID format.
 type ProvisionResult struct {
 	ID string `json:"id"`
 }
@@ -234,6 +236,13 @@ func (s *TenantService) Provision(ctx context.Context, req ProvisionRequest) (*P
 		return nil, fmt.Errorf("provision cluster: %w", err)
 	}
 	tenantID = info.ID
+	apiKey := info.ID
+	if s.credentials.IssuesIndependentKeys() {
+		// Zero can return the cluster ID as info.ID. Neither the cluster
+		// nor the new tenant identity may double as a client credential.
+		tenantID = credentials.NewTenantID()
+		apiKey = uuid.NewString()
+	}
 
 	// Encrypt password before storing
 	encryptedPassword, err := s.encryptor.Encrypt(ctx, info.Password)
@@ -256,8 +265,8 @@ func (s *TenantService) Provision(ctx context.Context, req ProvisionRequest) (*P
 
 	// Build tenant record
 	t := &domain.Tenant{
-		ID:             info.ID,
-		Name:           info.ID,
+		ID:             tenantID,
+		Name:           tenantID,
 		DBHost:         info.Host,
 		DBPort:         info.Port,
 		DBUser:         info.Username,
@@ -273,17 +282,18 @@ func (s *TenantService) Provision(ctx context.Context, req ProvisionRequest) (*P
 	}
 
 	t0 = time.Now()
-	createTenant := s.tenants.Create
 	if s.credentials != nil {
-		createTenant = s.credentials.CreateTenant
+		err = s.credentials.CreateTenant(ctx, t, apiKey)
+	} else {
+		err = s.tenants.Create(ctx, t)
 	}
-	if err := createTenant(ctx, t); err != nil {
+	if err != nil {
 		metrics.ProvisionTotal.WithLabelValues("error").Inc()
 		s.logger.Error("orphaned cluster: tenants.Create failed",
-			"tenant_id", logsafe.TenantID(info.ID),
-			"cluster_id", logsafe.ClusterIDForTenant(info.ClusterID, info.ID),
+			"tenant_id", logsafe.TenantID(tenantID),
+			"cluster_id", logsafe.ClusterIDForTenant(info.ClusterID, tenantID),
 			"provider", providerType,
-			"err", logsafe.Error(err, info.ID, info.ClusterID))
+			"err", logsafe.Error(err, tenantID, info.ClusterID))
 		s.logProvisionFailure(ctx, tenantID, req, err)
 		return nil, fmt.Errorf("create tenant record: %w", err)
 	}
@@ -295,7 +305,7 @@ func (s *TenantService) Provision(ctx context.Context, req ProvisionRequest) (*P
 	// Use plaintext password for DSN (DBPassword in t is encrypted for storage)
 	plainTenant := *t
 	plainTenant.DBPassword = info.Password
-	db, err := s.pool.Get(ctx, info.ID, plainTenant.DSNForBackend(s.pool.Backend()))
+	db, err := s.pool.Get(ctx, tenantID, plainTenant.DSNForBackend(s.pool.Backend()))
 	if err != nil {
 		metrics.ProvisionTotal.WithLabelValues("error").Inc()
 		s.logProvisionFailure(ctx, tenantID, req, err)
@@ -305,7 +315,7 @@ func (s *TenantService) Provision(ctx context.Context, req ProvisionRequest) (*P
 	t0 = time.Now()
 	if err := s.provisioner.InitSchema(ctx, db); err != nil {
 		if s.logger != nil {
-			s.logger.Error("tenant schema init failed", "tenant_id", logsafe.TenantID(info.ID), "err", logsafe.Error(err, info.ID))
+			s.logger.Error("tenant schema init failed", "tenant_id", logsafe.TenantID(tenantID), "err", logsafe.Error(err, tenantID))
 		}
 		metrics.ProvisionTotal.WithLabelValues("error").Inc()
 		s.logProvisionFailure(ctx, tenantID, req, err)
@@ -316,7 +326,7 @@ func (s *TenantService) Provision(ctx context.Context, req ProvisionRequest) (*P
 	metrics.ProvisionStepDuration.WithLabelValues("init_schema").Observe(elapsed.Seconds())
 
 	t0 = time.Now()
-	if err := s.tenants.UpdateSchemaVersion(ctx, info.ID, 1); err != nil {
+	if err := s.tenants.UpdateSchemaVersion(ctx, tenantID, 1); err != nil {
 		metrics.ProvisionTotal.WithLabelValues("error").Inc()
 		s.logProvisionFailure(ctx, tenantID, req, err)
 		return nil, fmt.Errorf("update schema version: %w", err)
@@ -326,7 +336,7 @@ func (s *TenantService) Provision(ctx context.Context, req ProvisionRequest) (*P
 	metrics.ProvisionStepDuration.WithLabelValues("update_schema_version").Observe(elapsed.Seconds())
 
 	t0 = time.Now()
-	if err := s.tenants.UpdateStatus(ctx, info.ID, domain.TenantActive); err != nil {
+	if err := s.tenants.UpdateStatus(ctx, tenantID, domain.TenantActive); err != nil {
 		metrics.ProvisionTotal.WithLabelValues("error").Inc()
 		s.logProvisionFailure(ctx, tenantID, req, err)
 		return nil, fmt.Errorf("activate tenant: %w", err)
@@ -336,21 +346,19 @@ func (s *TenantService) Provision(ctx context.Context, req ProvisionRequest) (*P
 	metrics.ProvisionStepDuration.WithLabelValues("update_status").Observe(elapsed.Seconds())
 
 	totalElapsed := time.Since(total)
-	s.logger.Info("provision step", "step", "total", "duration_ms", totalElapsed.Milliseconds(), "tenant_id", logsafe.TenantID(info.ID))
+	s.logger.Info("provision step", "step", "total", "duration_ms", totalElapsed.Milliseconds(), "tenant_id", logsafe.TenantID(tenantID))
 	metrics.ProvisionStepDuration.WithLabelValues("total").Observe(totalElapsed.Seconds())
 	metrics.ProvisionTotal.WithLabelValues("success").Inc()
-	s.logProvisionComplete(ctx, info.ID, req)
+	s.logProvisionComplete(ctx, tenantID, req)
 
 	if len(req.UTM) > 0 && s.utms != nil {
-		utm := utmFromRequest(info.ID, req.UTM)
+		utm := utmFromRequest(tenantID, req.UTM)
 		if err := s.utms.Create(ctx, utm); err != nil {
-			s.logger.Warn("utm save failed (non-fatal)", "tenant_id", logsafe.TenantID(info.ID), "err", logsafe.Error(err, info.ID))
+			s.logger.Warn("utm save failed (non-fatal)", "tenant_id", logsafe.TenantID(tenantID), "err", logsafe.Error(err, tenantID))
 		}
 	}
 
-	return &ProvisionResult{
-		ID: info.ID,
-	}, nil
+	return &ProvisionResult{ID: apiKey}, nil
 }
 
 // GetInfo returns tenant info including agent and memory counts.

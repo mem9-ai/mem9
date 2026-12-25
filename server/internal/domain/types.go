@@ -65,7 +65,7 @@ const ChainKeyPrefix = "chain_"
 type ChainSource struct {
 	ChainID      string `json:"chain_id"`
 	NodePosition int    `json:"node_position"`
-	// TenantID is the node's Space key. It is computed per request, never stored,
+	// TenantID can be a legacy Space key. It is computed per request, never stored,
 	// and must not leave the server: runtime code uses it to de-duplicate and to
 	// pick the Space-scoped webhook, but it is hidden from every JSON encoding.
 	TenantID        string `json:"-"`

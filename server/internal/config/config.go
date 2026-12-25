@@ -303,9 +303,9 @@ func Load() (*Config, error) {
 	}
 
 	switch cfg.SpaceCredentialWrites {
-	case credentials.WriteLegacy, credentials.WriteReferences:
+	case credentials.WriteLegacy, credentials.WriteReferences, credentials.WriteIndependent:
 	default:
-		return nil, fmt.Errorf("MNEMO_SPACE_CREDENTIAL_WRITES must be legacy or references")
+		return nil, fmt.Errorf("MNEMO_SPACE_CREDENTIAL_WRITES must be legacy, references or independent")
 	}
 
 	switch cfg.EncryptWriteFormat {

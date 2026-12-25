@@ -16,8 +16,9 @@ import (
 type WriteMode string
 
 const (
-	WriteLegacy     WriteMode = "legacy"
-	WriteReferences WriteMode = "references"
+	WriteLegacy      WriteMode = "legacy"
+	WriteReferences  WriteMode = "references"
+	WriteIndependent WriteMode = "independent"
 )
 
 // Store resolves client Space keys to control-plane tenant identities.
@@ -36,8 +37,12 @@ func New(db *sql.DB, backend, secretFile string, mode WriteMode) (*Store, error)
 	return &Store{db: db, backend: backend, keys: keys, writeMode: mode}, nil
 }
 
+func (s *Store) IssuesIndependentKeys() bool {
+	return s != nil && s.writeMode == WriteIndependent
+}
+
 func (s *Store) WritesReferences() bool {
-	return s != nil && s.writeMode == WriteReferences
+	return s != nil && (s.writeMode == WriteReferences || s.writeMode == WriteIndependent)
 }
 
 // Keyring returns the keyring loaded for credential storage.
@@ -116,7 +121,7 @@ LEFT JOIN space_keys k ON k.tenant_id = t.id WHERE t.id = ? AND k.id IS NULL`), 
 }
 
 // CreateTenant registers the tenant and its client key in one transaction.
-func (s *Store) CreateTenant(ctx context.Context, t *domain.Tenant) error {
+func (s *Store) CreateTenant(ctx context.Context, t *domain.Tenant, apiKey string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return errors.New("begin tenant registration failed")
@@ -130,7 +135,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIM
 	if err != nil {
 		return errors.New("tenant registration failed")
 	}
-	if _, err := s.insertKey(ctx, tx, t.ID, t.ID); err != nil {
+	if _, err := s.insertKey(ctx, tx, t.ID, apiKey); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

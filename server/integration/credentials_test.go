@@ -73,7 +73,7 @@ func TestCredentialMappings(t *testing.T) {
 	schema, err := os.ReadFile("../schema.sql")
 	must(t, err)
 	for _, statement := range statements(string(schema)) {
-		for _, table := range []string{"tenants", "space_keys", "space_chains", "space_chain_bindings", "space_chain_nodes"} {
+		for _, table := range []string{"tenants", "space_keys", "tenant_utm", "space_chains", "space_chain_bindings", "space_chain_nodes"} {
 			if strings.HasPrefix(strings.TrimSpace(statement), "CREATE TABLE IF NOT EXISTS "+table+" (") {
 				exec(t, ctx, db, statement)
 				if table == "space_keys" {
@@ -98,7 +98,7 @@ func TestCredentialMappings(t *testing.T) {
 	old, fresh := uuid.NewString(), uuid.NewString()
 	must(t, repo.Create(ctx, &domain.Tenant{ID: old, Name: old, DBHost: "unused", DBPort: 4000, DBUser: "unused", DBPassword: "unused", DBName: "unused", Provider: "tidb_zero", Status: domain.TenantActive}))
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := service.NewTenantService(repo, fixtureProvisioner{fresh}, realPool{db}, logger, "", 0, 0, false, encrypt.NewPlainEncryptor()).WithCredentials(store)
+	svc := service.NewTenantService(repo, fixtureProvisioner{id: fresh}, realPool{db}, logger, "", 0, 0, false, encrypt.NewPlainEncryptor()).WithCredentials(store)
 	chains := repository.NewSpaceChainRepo("tidb", db)
 	authPool := &observedPool{realPool: realPool{db}}
 	authEncryptor := &observedEncryptor{Encryptor: encrypt.NewPlainEncryptor()}
@@ -115,7 +115,7 @@ func TestCredentialMappings(t *testing.T) {
 	manager := runtimeusage.NewManager(runtimeusage.Config{Enabled: true}, quota, nil, logger)
 	pass := func(h http.Handler) http.Handler { return h }
 	router := handler.NewServer(svc, nil, "", nil, nil, "", false, service.IngestMode(""), "tidb", logger).
-		WithSpaceChainService(service.NewSpaceChainService(chains), 0.8).
+		WithSpaceChainService(service.NewSpaceChainService(chains).WithCredentials(store), 0.8).
 		WithRuntimeUsage(manager).Router(tenantMW, pass, apiMW, pass)
 
 	created := request(t, router, http.MethodPost, "/v1alpha1/mem9s", "", http.StatusCreated)
@@ -180,7 +180,7 @@ func TestCredentialMappings(t *testing.T) {
 	request(t, api, http.MethodGet, "/", uuid.NewString(), http.StatusBadRequest)
 
 	// A synthetic remapping proves lookup precedence and raw-key propagation
-	// even when the resolved tenant ID differs; provisioning never makes this change.
+	// even when the resolved tenant ID differs.
 	exec(t, ctx, db, "UPDATE space_keys SET tenant_id=? WHERE tenant_id=?", old, fresh)
 	assertAuth(fresh, old)
 	exec(t, ctx, db, "UPDATE space_keys SET tenant_id=? WHERE tenant_id=?", fresh, old)
@@ -268,16 +268,84 @@ func TestCredentialMappings(t *testing.T) {
 	testReferenceOutbox(t, ctx, db, writer, store, subject(fresh), subject(old), subject(chainKey))
 	assertAuth(old, old)
 
+	splitWriter, err := credentials.New(db, "tidb", secret, credentials.WriteIndependent)
+	must(t, err)
+	clusterID := uuid.NewString()
+	splitSvc := service.NewTenantService(repo, fixtureProvisioner{id: clusterID, clusterID: clusterID}, realPool{db}, logger, "", 0, 0, false, encrypt.NewPlainEncryptor()).WithCredentials(splitWriter)
+	splitSvc.WithUTMRepo(repository.NewUTMRepo("tidb", db))
+	splitRouter := handler.NewServer(splitSvc, nil, "", nil, nil, "", false, service.IngestMode(""), "tidb", logger).Router(tenantMW, pass, writerMW, pass)
+	created = request(t, splitRouter, http.MethodPost, "/v1alpha1/mem9s?utm_source=split", "", http.StatusCreated)
+	must(t, json.Unmarshal(created.Body.Bytes(), &provision))
+	key := provision.ID
+	mapping, err := store.Lookup(ctx, key)
+	must(t, err)
+	tenantID := mapping.TenantID
+	if uuid.Validate(key) != nil || key == clusterID || key == mapping.ID || !credentials.IsInternalTenantID(tenantID) || tenantID == mapping.ID {
+		t.Fatal("client key, credential ID, internal ID and Zero cluster ID must be distinct")
+	}
+	registered, err := repo.GetByID(ctx, tenantID)
+	must(t, err)
+	if registered.Name != tenantID || registered.ClusterID != clusterID || registered.Status != domain.TenantActive || registered.SchemaVersion != 1 {
+		t.Fatal("new tenant metadata or activation changed")
+	}
+	var source string
+	must(t, db.QueryRowContext(ctx, "SELECT source FROM tenant_utm WHERE tenant_id=?", tenantID).Scan(&source))
+	if source != "split" {
+		t.Fatal("UTM attribution did not follow the internal tenant ID")
+	}
+	assertAuth(key, tenantID)
+	for _, invalid := range []string{tenantID, mapping.ID, clusterID} {
+		request(t, api, http.MethodGet, "/", invalid, http.StatusBadRequest)
+		request(t, pathAPI, http.MethodGet, "/"+invalid, "", http.StatusNotFound)
+		request(t, router, http.MethodGet, "/v1alpha2/status", invalid, http.StatusNotFound)
+		request(t, router, http.MethodGet, "/v1alpha2/mem9s/runtime-state", invalid, http.StatusNotFound)
+	}
+	replace := func(candidate string, status int) {
+		t.Helper()
+		body := `{"nodes":[{"tenant_id":"` + old + `"},{"tenant_id":"` + candidate + `"}]}`
+		r := httptest.NewRequest(http.MethodPut, "/v1alpha2/space-chains/"+chain+"/nodes", strings.NewReader(body))
+		r.Header.Set("X-API-Key", chainKey)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != status || strings.Contains(w.Body.String(), key) || strings.Contains(w.Body.String(), tenantID) {
+			t.Fatalf("unexpected Chain node response, status %d", w.Code)
+		}
+	}
+	replace(key, http.StatusOK)
+	replace(tenantID, http.StatusNotFound)
+	nodes, err := chains.ListNodes(ctx, chain)
+	must(t, err)
+	if len(nodes) != 2 || nodes[0].TenantID != old || nodes[1].TenantID != tenantID {
+		t.Fatal("Chain did not persist internal tenant IDs")
+	}
+	request(t, api, http.MethodGet, "/", chainKey, http.StatusOK)
+	testReferenceOutbox(t, ctx, db, splitWriter, store, subject(key), subject(fresh), subject(chainKey))
+	if _, err := store.ResolveReference(ctx, credentials.SpaceKeyVersion, mapping.ID, fresh); err == nil {
+		t.Fatal("resolved a reference for the wrong tenant")
+	}
+	exec(t, ctx, db, "UPDATE space_keys SET encrypted_key=? WHERE id=?", ciphertext, mapping.ID)
+	if _, err := store.ResolveReference(ctx, credentials.SpaceKeyVersion, mapping.ID, tenantID); err == nil {
+		t.Fatal("accepted another credential's ciphertext")
+	}
+	exec(t, ctx, db, "DELETE FROM space_keys WHERE id=?", mapping.ID)
+	request(t, api, http.MethodGet, "/", key, http.StatusBadRequest)
+	request(t, api, http.MethodGet, "/", tenantID, http.StatusBadRequest)
+	replace(tenantID, http.StatusNotFound)
+
 	// Removing the mapping table must fail reads explicitly, not fall through.
 	// A failed mapping insert must also roll back its preceding tenant insert.
 	exec(t, ctx, db, "RENAME TABLE space_keys TO space_keys_unavailable")
 	request(t, api, http.MethodGet, "/", old, http.StatusServiceUnavailable)
 	failedID := uuid.NewString()
-	failedSvc := service.NewTenantService(repo, fixtureProvisioner{failedID}, realPool{db}, logger, "", 0, 0, false, encrypt.NewPlainEncryptor()).WithCredentials(store)
+	failedSvc := service.NewTenantService(repo, fixtureProvisioner{id: failedID}, realPool{db}, logger, "", 0, 0, false, encrypt.NewPlainEncryptor()).WithCredentials(store)
 	if _, err := failedSvc.Provision(ctx, service.ProvisionRequest{}); err == nil {
 		t.Fatal("provisioning succeeded without its credential mapping")
 	}
-	if _, err := repo.GetByID(ctx, failedID); !errors.Is(err, domain.ErrNotFound) {
+	if _, err := splitSvc.Provision(ctx, service.ProvisionRequest{}); err == nil {
+		t.Fatal("split provisioning succeeded without its credential mapping")
+	}
+	must(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tenants").Scan(&count))
+	if count != 3 {
 		t.Fatal("failed mapping insert left a partially provisioned tenant")
 	}
 	exec(t, ctx, db, "RENAME TABLE space_keys_unavailable TO space_keys")
@@ -310,10 +378,10 @@ func (e *observedEncryptor) Decrypt(ctx context.Context, ciphertext string) (str
 	return e.Encryptor.Decrypt(ctx, ciphertext)
 }
 
-type fixtureProvisioner struct{ id string }
+type fixtureProvisioner struct{ id, clusterID string }
 
 func (p fixtureProvisioner) Provision(context.Context) (*tenant.ClusterInfo, error) {
-	return &tenant.ClusterInfo{ID: p.id, Host: "unused", Port: 4000, Username: "unused", Password: "unused", DBName: "unused"}, nil
+	return &tenant.ClusterInfo{ID: p.id, ClusterID: p.clusterID, Host: "unused", Port: 4000, Username: "unused", Password: "unused", DBName: "unused"}, nil
 }
 func (fixtureProvisioner) InitSchema(context.Context, *sql.DB) error { return nil }
 func (fixtureProvisioner) ProviderType() string                      { return "tidb_zero" }

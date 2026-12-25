@@ -11,16 +11,23 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/qiffang/mnemos/server/internal/credentials"
 	"github.com/qiffang/mnemos/server/internal/domain"
 	"github.com/qiffang/mnemos/server/internal/repository"
 )
 
 type SpaceChainService struct {
-	chains repository.SpaceChainRepo
+	chains      repository.SpaceChainRepo
+	credentials *credentials.Store
 }
 
 func NewSpaceChainService(chains repository.SpaceChainRepo) *SpaceChainService {
 	return &SpaceChainService{chains: chains}
+}
+
+func (s *SpaceChainService) WithCredentials(store *credentials.Store) *SpaceChainService {
+	s.credentials = store
+	return s
 }
 
 type CreateSpaceChainRequest struct {
@@ -295,13 +302,19 @@ func (s *SpaceChainService) ReplaceNodes(ctx context.Context, chainID string, re
 	seenTenant := make(map[string]struct{}, len(req.Nodes))
 	seenExternal := make(map[string]struct{}, len(req.Nodes))
 	for i, in := range req.Nodes {
-		tenantID := strings.TrimSpace(in.TenantID)
-		if tenantID == "" {
+		key := strings.TrimSpace(in.TenantID)
+		if key == "" {
 			return nil, &domain.ValidationError{Field: "nodes", Message: "tenant_id required"}
 		}
-		if strings.HasPrefix(tenantID, domain.ChainKeyPrefix) {
+		if strings.HasPrefix(key, domain.ChainKeyPrefix) {
 			return nil, &domain.ValidationError{Field: "nodes", Message: "chain nodes must be spaces, not Space Chains"}
 		}
+		// The wire field is historically named tenant_id but carries a Space key.
+		mapping, err := s.credentials.Lookup(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		tenantID := mapping.TenantID
 		if _, ok := seenTenant[tenantID]; ok {
 			return nil, &domain.ValidationError{Field: "nodes", Message: "duplicate tenant_id"}
 		}
