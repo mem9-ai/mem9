@@ -232,6 +232,7 @@ func chainNodeAuth(auth *domain.AuthInfo, node domain.ChainAuthNode) *domain.Aut
 		TenantDB:      node.TenantDB,
 		ClusterID:     node.ClusterID,
 		APIKeySubject: apiKeySubject,
+		CredentialID:  auth.CredentialID,
 	}
 }
 

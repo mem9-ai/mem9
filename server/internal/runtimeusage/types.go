@@ -85,6 +85,7 @@ type Subject struct {
 	TenantID      string
 	ClusterID     string
 	APIKeySubject string
+	CredentialID  string
 	APIKeyStatus  string
 	AgentName     string
 }

@@ -29,6 +29,7 @@ type Event struct {
 
 	OperationID   string
 	APIKeySubject string
+	CredentialID  string
 	EventType     string
 	Meter         string
 	Units         int64

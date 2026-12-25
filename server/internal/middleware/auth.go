@@ -70,16 +70,18 @@ func WithCredentials(store *credentials.Store) authOption {
 	return func(c *authConfig) { c.credentials = store }
 }
 
-func lookupCredentialTenant(ctx context.Context, repo repository.TenantRepo, key string, store *credentials.Store) (*domain.Tenant, error) {
-	tenantID := key
-	if store != nil {
-		var err error
-		tenantID, err = store.LookupTenantID(ctx, key)
-		if err != nil {
-			return nil, err
-		}
+func lookupCredentialTenant(ctx context.Context, repo repository.TenantRepo, key string, store *credentials.Store) (*domain.Tenant, string, error) {
+	mapping, err := store.Lookup(ctx, key)
+	if err != nil {
+		return nil, "", err
 	}
-	return repo.GetByID(ctx, tenantID)
+	// Even after stopping new registrations, split tenants must keep
+	// producing reference-only retries on every instance.
+	if !store.WritesReferences() && !credentials.IsInternalTenantID(mapping.TenantID) {
+		mapping.ID = ""
+	}
+	t, err := repo.GetByID(ctx, mapping.TenantID)
+	return t, mapping.ID, err
 }
 
 func isSpendLimitError(err error) bool {
@@ -232,14 +234,14 @@ func ResolveTenant(
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authStart := time.Now()
-			tenantID := chi.URLParam(r, "tenantID")
+			tenantID := strings.TrimSpace(chi.URLParam(r, "tenantID"))
 			if tenantID == "" {
 				writeError(w, http.StatusBadRequest, "missing tenant ID in path")
 				return
 			}
 
 			lookupStart := time.Now()
-			t, err := lookupCredentialTenant(r.Context(), tenantRepo, tenantID, state.credentials)
+			t, credentialID, err := lookupCredentialTenant(r.Context(), tenantRepo, tenantID, state.credentials)
 			lookupDuration := time.Since(lookupStart)
 			if err != nil {
 				if state.credentials != nil && !errors.Is(err, domain.ErrNotFound) {
@@ -336,6 +338,7 @@ func ResolveTenant(
 				TenantDB:      db,
 				ClusterID:     t.ClusterID,
 				APIKeySubject: tenantID,
+				CredentialID:  credentialID,
 			}
 			if agentID := r.Header.Get(AgentIDHeader); agentID != "" {
 				info.AgentName = agentID
@@ -402,6 +405,20 @@ func ResolveApiKey(
 					info.AgentName = agentID
 				}
 
+				info.APIKeySubject = apiKey
+				if state.credentials.WritesReferences() {
+					for _, binding := range chain.Bindings {
+						if binding.ChainAPIKey == apiKey && !binding.Disabled {
+							info.CredentialID = binding.ID
+							break
+						}
+					}
+					if info.CredentialID == "" {
+						writeError(w, http.StatusBadRequest, "invalid API key")
+						return
+					}
+				}
+
 				nodes, totalPoolDuration, err := resolveSpaceChainAuthNodes(
 					r.Context(),
 					chain.ID,
@@ -421,7 +438,6 @@ func ResolveApiKey(
 					return
 				}
 				info.Chain.Nodes = nodes
-				info.APIKeySubject = apiKey
 
 				slog.InfoContext(r.Context(), "tenant auth resolved",
 					"auth_mode", "space_chain_key",
@@ -437,7 +453,7 @@ func ResolveApiKey(
 			}
 
 			lookupStart := time.Now()
-			t, err := lookupCredentialTenant(r.Context(), tenantRepo, apiKey, state.credentials)
+			t, credentialID, err := lookupCredentialTenant(r.Context(), tenantRepo, apiKey, state.credentials)
 			lookupDuration := time.Since(lookupStart)
 			if err != nil {
 				if state.credentials != nil && !errors.Is(err, domain.ErrNotFound) {
@@ -532,6 +548,7 @@ func ResolveApiKey(
 				TenantDB:      db,
 				ClusterID:     t.ClusterID,
 				APIKeySubject: apiKey,
+				CredentialID:  credentialID,
 			}
 			if agentID := r.Header.Get(AgentIDHeader); agentID != "" {
 				info.AgentName = agentID

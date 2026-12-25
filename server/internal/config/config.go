@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/qiffang/mnemos/server/internal/credentials"
 	"github.com/qiffang/mnemos/server/internal/runtimeusage"
 	"github.com/qiffang/mnemos/server/internal/secrets"
 )
@@ -129,7 +130,8 @@ type Config struct {
 	EncryptType string
 	// EncryptWriteFormat controls the format used for newly written control-plane
 	// secrets. Readers always support both legacy and enc_v1 values.
-	EncryptWriteFormat string
+	EncryptWriteFormat    string
+	SpaceCredentialWrites credentials.WriteMode
 	// EncryptKey is the encryption key or KMS key ID.
 	// For "md5": the key string used to derive the AES key.
 	// For "kms": the KMS key ID, ARN, alias name, or alias ARN.
@@ -278,6 +280,7 @@ func Load() (*Config, error) {
 		RuntimeUsageNoticeCacheTTL:       envDuration("MNEMO_RUNTIME_USAGE_NOTICE_CACHE_TTL", 30*time.Second),
 		RuntimeUsageNoticeStaleTTL:       envDuration("MNEMO_RUNTIME_USAGE_NOTICE_STALE_TTL", 2*time.Minute),
 		EncryptType:                      envOr("MNEMO_ENCRYPT_TYPE", "plain"),
+		SpaceCredentialWrites:            credentials.WriteMode(envOr("MNEMO_SPACE_CREDENTIAL_WRITES", string(credentials.WriteLegacy))),
 		EncryptWriteFormat:               envOr("MNEMO_ENCRYPT_WRITE_FORMAT", secrets.WriteFormatLegacy),
 		EncryptKey:                       os.Getenv("MNEMO_ENCRYPT_KEY"),
 		DebugLLM:                         envBool("MNEMO_DEBUG_LLM", false),
@@ -297,6 +300,12 @@ func Load() (*Config, error) {
 		// ok
 	default:
 		return nil, fmt.Errorf("unsupported MNEMO_INGEST_MODE %q; valid values are \"smart\" and \"raw\"", cfg.IngestMode)
+	}
+
+	switch cfg.SpaceCredentialWrites {
+	case credentials.WriteLegacy, credentials.WriteReferences:
+	default:
+		return nil, fmt.Errorf("MNEMO_SPACE_CREDENTIAL_WRITES must be legacy or references")
 	}
 
 	switch cfg.EncryptWriteFormat {
@@ -565,6 +574,7 @@ func (c *Config) LogValue() slog.Value {
 		slog.String("DBBackend", c.DBBackend),
 		slog.String("EncryptType", c.EncryptType),
 		slog.String("EncryptWriteFormat", c.EncryptWriteFormat),
+		slog.String("SpaceCredentialWrites", string(c.SpaceCredentialWrites)),
 		slog.Bool("EncryptKeyConfigured", c.EncryptKey != ""),
 		slog.Bool("RuntimeUsageEnabled", c.RuntimeUsageEnabled),
 		slog.Bool("RuntimeUsageInternalSecretConfigured", c.RuntimeUsageInternalSecret != ""),
