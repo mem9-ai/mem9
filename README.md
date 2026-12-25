@@ -111,7 +111,7 @@ Use this endpoint when you want mem9 to auto-provision a new TiDB-backed space.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/v1alpha1/mem9s` | TiDB auto-provision endpoint when a provisioner is configured. TiDB Zero enables this path by default on `tidb`; TiDB Cloud Pool uses `MNEMO_TIDB_ZERO_ENABLED=false` with `MNEMO_TIDBCLOUD_API_KEY` and `MNEMO_TIDBCLOUD_API_SECRET`. Manual-bootstrap deployments use pre-existing tenants instead of this path. Returns `{ "id" }`. Accepts optional `utm_*` query params for attribution logging |
+| `POST` | `/v1alpha1/mem9s` | TiDB auto-provision endpoint when a provisioner is configured. TiDB Zero enables this path by default on `tidb`; TiDB Cloud Pool uses `MNEMO_TIDB_ZERO_ENABLED=false` with `MNEMO_TIDBCLOUD_API_KEY` and `MNEMO_TIDBCLOUD_API_SECRET`. Manual-bootstrap deployments use pre-existing tenants instead of this path. Returns the Space API key in `id`. Treat it as a secret. Accepts optional `utm_*` query params for attribution logging |
 
 Prefer `v1alpha2` for all new integrations. It uses `X-API-Key` and is the primary API surface for current runtimes.
 
@@ -346,12 +346,19 @@ Metering location is configured as a single destination URL. Supported schemes a
 
 #### Space credentials
 
-`MNEMO_SPACE_CREDENTIAL_WRITES` controls runtime usage outbox writes. All modes read both old and new records. No schema change is needed.
+`MNEMO_SPACE_CREDENTIAL_WRITES` controls new registrations and runtime usage outbox writes. All modes read both old and new records. The existing `space_keys` table and `MNEMO_SPACE_CREDENTIAL_KEYRING_FILE` are required. No schema change is needed for this rollout.
 
-1. Deploy this version in `legacy` (default) to **all** API servers and outbox workers sharing the database. Older workers mark unknown subject versions as failed.
-2. Set `references` to store the Space credential ID or Chain binding ID. Verify commit, release and metering retries with `inspect-outbox`. A legacy Space missing a mapping gets one on its first outbox write. Authentication stays read-only.
+| Mode | New Space | New runtime usage rows |
+|------|-----------|------------------------|
+| `legacy` (default) | Existing provisioning behavior | Existing subject format for legacy Spaces |
+| `references` | Existing provisioning behavior | Space credential ID or Chain binding ID |
+| `independent` | Separate random client key and internal tenant ID | Same references |
 
-Keep the upgraded readers, credential rows, Chain bindings and required key versions available. Never roll back to a pre-upgrade binary after enabling writes.
+1. Deploy this version in `legacy` to **all** API servers and outbox workers sharing the database. Older workers mark unknown subject versions as failed. Older servers also accept internal tenant IDs as keys.
+2. Set `references`. Verify commit, release and metering retries against the original operation ID and billing subject with `inspect-outbox`. Keep matching keyring versions on every replica. A legacy Space missing a mapping gets one on its first outbox write. Authentication stays read-only.
+3. Set `independent`. Verify a new Space through the header and legacy path APIs and add it to a Chain alongside an existing Space. The `id` response, `X-API-Key`, legacy path parameter and Chain node input `tenant_id` all carry the **client key**. The new tenant ID is a compact UUID with a reserved `tnt_` prefix. It cannot authenticate, even if its mapping goes missing.
+
+To pause independent provisioning, return to `references` on the upgraded binary. Keep the upgraded readers, credential rows, Chain bindings and required key versions available. Never roll back to a pre-upgrade binary after enabling writes. Existing Space keys and tenant IDs are unchanged.
 
 #### Runtime Usage Quota And Metering
 

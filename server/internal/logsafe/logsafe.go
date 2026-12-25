@@ -11,7 +11,7 @@ import (
 )
 
 // TenantID returns a stable, non-replayable fingerprint, never a key prefix.
-// Tenant IDs remain valid API keys even when credential mappings are enabled.
+// Legacy tenant IDs may still be valid Space keys.
 func TenantID(id string) string {
 	if id == "" {
 		return ""
@@ -20,7 +20,7 @@ func TenantID(id string) string {
 	return "sha256:" + hex.EncodeToString(sum[:12])
 }
 
-// ClusterID masks UUIDs because TiDB Zero uses the same UUID as its API key.
+// ClusterID masks UUIDs because legacy TiDB Zero cluster IDs can be API keys.
 // Other providers use separate cluster identifiers that remain useful in logs.
 // Prefer ClusterIDForTenant wherever the tenant ID is known.
 func ClusterID(id string) string {
@@ -31,7 +31,7 @@ func ClusterID(id string) string {
 }
 
 // ClusterIDForTenant also masks a cluster ID of any format that equals the
-// tenant ID, because the tenant ID is a valid API key. Use it for metric labels
+// tenant ID, because legacy IDs can be API keys. Use it for metric labels
 // as well as logs.
 func ClusterIDForTenant(id, tenantID string) string {
 	if id == tenantID {

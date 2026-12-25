@@ -1291,7 +1291,7 @@ const spaceChainDeleteBodyFields: SiteApiFieldCopy[] = [
 
 const spaceChainNodesBodyFields: SiteApiFieldCopy[] = [
   { name: 'nodes', description: 'Ordered array of Space Chain node inputs.', required: true },
-  { name: 'nodes[].tenant_id', description: 'Space API key / tenant id for the node.', required: true },
+  { name: 'nodes[].tenant_id', description: 'Space API key for this node.', required: true },
   { name: 'nodes[].external_space_id', description: 'Optional console Space id for display and sync.' },
   { name: 'nodes[].display_name', description: 'Optional display name for the node.' },
 ];
@@ -1546,7 +1546,7 @@ const spaceChainEndpointGroup: SiteApiEndpointGroupCopy = {
       path: '/v1alpha2/space-chains/{chain_id}/nodes',
       summary: 'Replace Space Chain nodes.',
       description:
-        'Replaces the entire ordered node list. Each node must reference a normal Space key / tenant id, not another Space Chain key.',
+        'Replaces the ordered node list. Set each `tenant_id` to the corresponding Space API key.',
       headers: chainJSONWriteHeaders,
       bodyFields: spaceChainNodesBodyFields,
       responseFields: spaceChainNodesResponseFields,
@@ -5457,6 +5457,8 @@ const releaseNotesPageCopyByLocale: Record<SiteLocale, SiteReleaseNotesPageCopy>
 
 const apiSharedTextTranslations: Partial<Record<SiteLocale, Record<string, string>>> = {
   zh: {
+    'Space API key for this node.': '该节点的 Space API Key。',
+    'Replaces the ordered node list. Set each `tenant_id` to the corresponding Space API key.': '替换有序节点列表。每个 `tenant_id` 填对应 Space 的 API Key。',
     'mem9 API key for your space.': '你的 mem9 space API key。',
     'Optional agent identity header for attribution.': '可选的 agent 身份 header，用于归因。',
     'Set to `application/json` for JSON request bodies.': '发送 JSON 请求体时设为 `application/json`。',
@@ -5591,7 +5593,6 @@ const apiSharedTextTranslations: Partial<Record<SiteLocale, Record<string, strin
     'Returns the ordered node list. Node positions are zero-based and define sequential recall order.': '返回有序节点列表。节点 position 从 0 开始，并定义顺序 recall 的访问顺序。',
     'List nodes': '列出节点',
     'Replace Space Chain nodes.': '替换 Space Chain 节点。',
-    'Replaces the entire ordered node list. Each node must reference a normal Space key / tenant id, not another Space Chain key.': '替换整个有序节点列表。每个节点必须引用普通 Space key / tenant id，不能引用另一个 Space Chain key。',
     'Replace nodes': '替换节点',
     'Update a Space Chain knowledge extraction policy.': '更新 Space Chain 知识抽取策略。',
     'Configures a non-first target node for smart ingest routing. The node must have a non-empty `external_space_id`; nodes without one are not eligible routing targets. mem9 evaluates the natural-language prompt against each extracted fact and routes matching facts to this node. This policy controls extracted-fact writes; it does not filter recall queries.':
@@ -5632,6 +5633,8 @@ const apiSharedTextTranslations: Partial<Record<SiteLocale, Record<string, strin
     'Version check': '版本检查',
   },
   'zh-Hant': {
+    'Space API key for this node.': '此節點的 Space API Key。',
+    'Replaces the ordered node list. Set each `tenant_id` to the corresponding Space API key.': '取代有序節點清單。每個 `tenant_id` 請填入對應 Space 的 API Key。',
     'Update a Space Chain knowledge extraction policy.': '更新 Space Chain 知識擷取策略。',
     'Configures a non-first target node for smart ingest routing. The node must have a non-empty `external_space_id`; nodes without one are not eligible routing targets. mem9 evaluates the natural-language prompt against each extracted fact and routes matching facts to this node. This policy controls extracted-fact writes; it does not filter recall queries.':
       '為非首節點設定 smart ingest 路由。節點必須有非空的 `external_space_id`；缺少此欄位的節點不會成為路由目標。mem9 會用自然語言 prompt 判斷每筆擷取出的事實，並將符合的事實路由到此節點。此策略控制擷取事實的寫入，不會篩選 recall 查詢。',
@@ -5671,6 +5674,8 @@ const apiSharedTextTranslations: Partial<Record<SiteLocale, Record<string, strin
       '停用一個 active binding。API 會拒絕停用最後一個 active 管理 key；memory key 可以全部停用。',
   },
   ja: {
+    'Space API key for this node.': 'このノードの Space API キー。',
+    'Replaces the ordered node list. Set each `tenant_id` to the corresponding Space API key.': '順序付きノードリストを置き換えます。各 `tenant_id` に対応する Space の API キーを指定してください。',
     'Update a Space Chain knowledge extraction policy.': 'Space Chain の知識抽出ポリシーを更新します。',
     'Configures a non-first target node for smart ingest routing. The node must have a non-empty `external_space_id`; nodes without one are not eligible routing targets. mem9 evaluates the natural-language prompt against each extracted fact and routes matching facts to this node. This policy controls extracted-fact writes; it does not filter recall queries.':
       '先頭以外の target node に smart ingest routing を設定します。node には空でない `external_space_id` が必要で、未設定の node は routing target になりません。mem9 は抽出した各 fact を自然言語 prompt で評価し、一致した fact をこの node に route します。この policy は抽出 fact の write を制御し、recall query は filter しません。',
@@ -5710,6 +5715,8 @@ const apiSharedTextTranslations: Partial<Record<SiteLocale, Record<string, strin
       'active な binding を無効にします。最後の active な management key は無効にできず、API が拒否します。memory key はすべて無効にできます。',
   },
   ko: {
+    'Space API key for this node.': '이 노드의 Space API 키입니다.',
+    'Replaces the ordered node list. Set each `tenant_id` to the corresponding Space API key.': '노드 목록을 지정한 순서로 교체합니다. 각 `tenant_id`에 해당 Space의 API 키를 입력하세요.',
     'Update a Space Chain knowledge extraction policy.': 'Space Chain 지식 추출 policy를 업데이트합니다.',
     'Configures a non-first target node for smart ingest routing. The node must have a non-empty `external_space_id`; nodes without one are not eligible routing targets. mem9 evaluates the natural-language prompt against each extracted fact and routes matching facts to this node. This policy controls extracted-fact writes; it does not filter recall queries.':
       '첫 번째가 아닌 target node에 smart ingest routing을 설정합니다. node에는 비어 있지 않은 `external_space_id`가 있어야 하며, 없으면 routing target이 될 수 없습니다. mem9는 추출한 각 fact를 자연어 prompt로 평가해 일치하는 fact를 이 node로 route합니다. 이 policy는 추출 fact의 write를 제어하며 recall query를 filter하지 않습니다.',
@@ -5749,6 +5756,8 @@ const apiSharedTextTranslations: Partial<Record<SiteLocale, Record<string, strin
       '활성 binding을 비활성화합니다. 마지막 활성 management key는 비활성화할 수 없어 API가 거부합니다. memory key는 모두 비활성화할 수 있습니다.',
   },
   id: {
+    'Space API key for this node.': 'Kunci API Space untuk simpul ini.',
+    'Replaces the ordered node list. Set each `tenant_id` to the corresponding Space API key.': 'Mengganti daftar simpul berurutan. Isi setiap `tenant_id` dengan kunci API Space yang sesuai.',
     'Update a Space Chain knowledge extraction policy.': 'Perbarui kebijakan ekstraksi pengetahuan Space Chain.',
     'Configures a non-first target node for smart ingest routing. The node must have a non-empty `external_space_id`; nodes without one are not eligible routing targets. mem9 evaluates the natural-language prompt against each extracted fact and routes matching facts to this node. This policy controls extracted-fact writes; it does not filter recall queries.':
       'Mengatur smart ingest routing untuk target node selain node pertama. Node harus memiliki `external_space_id` yang tidak kosong; node tanpa nilai ini tidak dapat menjadi routing target. mem9 mengevaluasi prompt bahasa alami terhadap setiap fact yang diekstrak dan merutekan fact yang cocok ke node ini. Kebijakan ini mengatur write untuk fact hasil ekstraksi dan tidak memfilter recall query.',
@@ -5788,6 +5797,8 @@ const apiSharedTextTranslations: Partial<Record<SiteLocale, Record<string, strin
       'Menonaktifkan binding yang aktif. API menolak penonaktifan management key aktif terakhir; semua memory key boleh dinonaktifkan.',
   },
   th: {
+    'Space API key for this node.': 'คีย์ API ของ Space สำหรับโหนดนี้',
+    'Replaces the ordered node list. Set each `tenant_id` to the corresponding Space API key.': 'แทนที่รายการโหนดตามลำดับที่ระบุ กำหนด `tenant_id` แต่ละรายการเป็นคีย์ API ของ Space ที่เกี่ยวข้อง',
     'Update a Space Chain knowledge extraction policy.': 'อัปเดต policy การสกัดความรู้ของ Space Chain',
     'Configures a non-first target node for smart ingest routing. The node must have a non-empty `external_space_id`; nodes without one are not eligible routing targets. mem9 evaluates the natural-language prompt against each extracted fact and routes matching facts to this node. This policy controls extracted-fact writes; it does not filter recall queries.':
       'ตั้งค่า smart ingest routing ให้ target node ที่ไม่ใช่ node แรก โดย node ต้องมี `external_space_id` ที่ไม่ว่าง มิฉะนั้นจะไม่สามารถเป็น routing target ได้ mem9 จะประเมินแต่ละ fact ที่สกัดด้วย prompt ภาษาธรรมชาติและ route fact ที่ตรงกันไปยัง node นี้ policy นี้ควบคุมการ write fact ที่สกัดแล้ว และไม่ filter recall query',

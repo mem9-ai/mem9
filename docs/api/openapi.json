@@ -1982,7 +1982,7 @@
         "name": "tenantID",
         "in": "path",
         "required": true,
-        "description": "Tenant identifier in v1alpha1 tenant-path routes.",
+        "description": "Space API key in legacy v1alpha1 routes. Prefer X-API-Key on v1alpha2.",
         "schema": {
           "type": "string"
         }
@@ -2854,7 +2854,7 @@
         "properties": {
           "id": {
             "type": "string",
-            "description": "Provisioned tenant ID."
+            "description": "Space API key. Keep this value secret and use it in X-API-Key."
           }
         }
       },
