@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/qiffang/mnemos/server/internal/credentials"
 	"github.com/qiffang/mnemos/server/internal/logsafe"
 	"github.com/qiffang/mnemos/server/internal/metering"
 	"github.com/qiffang/mnemos/server/internal/metrics"
@@ -23,7 +24,7 @@ type Worker struct {
 
 type workerStore interface {
 	PendingRows(ctx context.Context, limit int) ([]outboxRow, error)
-	DecryptAPIKeySubjects(ctx context.Context, payload *outboxPayload) error
+	ResolveSubject(ctx context.Context, row outboxRow, payload *outboxPayload) error
 	MarkOperationDone(ctx context.Context, operationID string, reason string) error
 	MarkOperationRetryableFailure(ctx context.Context, operationID string, reason string) error
 	MarkOperationTerminalFailed(ctx context.Context, operationID string, reason string) error
@@ -83,7 +84,9 @@ func (w *Worker) runOnce(ctx context.Context) error {
 }
 
 func (w *Worker) processRow(ctx context.Context, row outboxRow) {
-	if row.SubjectVersion != subjectVersionTenantIDV1 {
+	switch row.SubjectVersion {
+	case subjectVersionTenantIDV1, credentials.SpaceKeyVersion, credentials.ChainBindingVersion:
+	default:
 		w.markUnknown(ctx, row, "unsupported subject version")
 		return
 	}
@@ -92,8 +95,13 @@ func (w *Worker) processRow(ctx context.Context, row outboxRow) {
 		w.markUnknown(ctx, row, "invalid outbox payload")
 		return
 	}
-	if err := w.store.DecryptAPIKeySubjects(ctx, &payload); err != nil {
-		w.markRetryable(ctx, row, errString("decrypt api key subject failed"))
+	if err := w.store.ResolveSubject(ctx, row, &payload); err != nil || apiKeySubjectFromOutbox(row, payload) == "" {
+		reason := "resolve credential reference failed"
+		if row.SubjectVersion == subjectVersionTenantIDV1 {
+			reason = "decrypt api key subject failed"
+		}
+		w.logger.ErrorContext(ctx, reason, "operation_id", row.OperationID, "subject_version", row.SubjectVersion)
+		w.markRetryable(ctx, row, errString(reason))
 		return
 	}
 
@@ -216,6 +224,7 @@ func rowSubject(row outboxRow, payload outboxPayload) Subject {
 		TenantID:      row.TenantID,
 		ClusterID:     row.ClusterID,
 		APIKeySubject: apiKeySubjectFromOutbox(row, payload),
+		CredentialID:  payload.CredentialID,
 	}
 }
 
@@ -226,7 +235,10 @@ func apiKeySubjectFromOutbox(row outboxRow, payload outboxPayload) string {
 	if payload.APIKeySubject != "" {
 		return payload.APIKeySubject
 	}
-	return row.TenantID
+	if row.SubjectVersion == subjectVersionTenantIDV1 && !credentials.IsInternalTenantID(row.TenantID) {
+		return row.TenantID
+	}
+	return ""
 }
 
 func eventFromOutbox(row outboxRow, payload outboxPayload) metering.Event {
@@ -238,6 +250,7 @@ func eventFromOutbox(row outboxRow, payload outboxPayload) metering.Event {
 		AgentID:       event.AgentName,
 		OperationID:   row.OperationID,
 		APIKeySubject: apiKeySubjectFromOutbox(row, payload),
+		CredentialID:  payload.CredentialID,
 		EventType:     event.EventType,
 		Meter:         event.Meter,
 		Units:         event.Units,

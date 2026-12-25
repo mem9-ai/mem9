@@ -54,7 +54,7 @@ func main() {
 	defer db.Close()
 	logger.Info("database connected", "backend", cfg.DBBackend)
 
-	credentialStore, err := credentials.New(db, cfg.DBBackend, os.Getenv("MNEMO_SPACE_CREDENTIAL_KEYRING_FILE"))
+	credentialStore, err := credentials.New(db, cfg.DBBackend, os.Getenv("MNEMO_SPACE_CREDENTIAL_KEYRING_FILE"), cfg.SpaceCredentialWrites)
 	if err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		err = credentialStore.CheckSchema(ctx)
@@ -64,6 +64,8 @@ func main() {
 		logger.Error("credential storage preflight failed", "err", err)
 		os.Exit(1)
 	}
+
+	logger.Info("Space credential writes configured", "mode", cfg.SpaceCredentialWrites)
 
 	// Warn if encryption type is non-default — changing this later breaks existing tenants.
 	if cfg.EncryptType != "" && cfg.EncryptType != "plain" {
@@ -198,7 +200,7 @@ func main() {
 	var runtimeUsageStore *runtimeusage.SQLStore
 	if cfg.RuntimeUsageEnabled {
 		if cfg.RuntimeUsageOutboxEnabled {
-			runtimeUsageStore = runtimeusage.NewSQLStore(db, cfg.DBBackend, outboxSubjectEncryptor)
+			runtimeUsageStore = runtimeusage.NewSQLStore(db, cfg.DBBackend, outboxSubjectEncryptor).WithCredentials(credentialStore)
 			if err := runtimeUsageStore.EnsureSchema(context.Background()); err != nil {
 				logger.Error("failed to initialize runtime usage outbox", "err", err)
 				os.Exit(1)
@@ -419,7 +421,7 @@ func runMigrateSecrets(args []string) int {
 	}
 	defer db.Close()
 
-	credentialStore, err := credentials.New(db, cfg.DBBackend, os.Getenv("MNEMO_SPACE_CREDENTIAL_KEYRING_FILE"))
+	credentialStore, err := credentials.New(db, cfg.DBBackend, os.Getenv("MNEMO_SPACE_CREDENTIAL_KEYRING_FILE"), cfg.SpaceCredentialWrites)
 	if err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		err = credentialStore.CheckSchema(ctx)
@@ -454,6 +456,7 @@ func runMigrateSecrets(args []string) int {
 		DB:          db,
 		Backend:     cfg.DBBackend,
 		Protector:   protector,
+		Credentials: credentialStore,
 		WriteFormat: cfg.EncryptWriteFormat,
 	}, opts, logger)
 	if err != nil {

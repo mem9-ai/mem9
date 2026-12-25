@@ -91,7 +91,7 @@ func TestCredentialMappings(t *testing.T) {
 	})
 	must(t, err)
 	must(t, os.WriteFile(secret, data, 0600))
-	store, err := credentials.New(db, "tidb", secret)
+	store, err := credentials.New(db, "tidb", secret, credentials.WriteLegacy)
 	must(t, err)
 	must(t, store.CheckSchema(ctx))
 	repo := repository.NewTenantRepo("tidb", db)
@@ -247,6 +247,26 @@ func TestCredentialMappings(t *testing.T) {
 			assertAuth(id, id)
 		}
 	}
+
+	// A reader-only replica and a writer share the same database.
+	writer, err := credentials.New(db, "tidb", secret, credentials.WriteReferences)
+	must(t, err)
+	writerMW := middleware.ResolveApiKey(repo, authPool, authEncryptor, nil, middleware.WithCredentials(writer), middleware.WithSpaceChainRepo(chains))
+	subject := func(key string) runtimeusage.Subject {
+		t.Helper()
+		var result runtimeusage.Subject
+		h := writerMW(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			auth := middleware.AuthFromContext(r.Context())
+			result = runtimeusage.Subject{TenantID: auth.TenantID, ClusterID: auth.ClusterID, APIKeySubject: auth.APIKeySubject, CredentialID: auth.CredentialID}
+		}))
+		request(t, h, http.MethodGet, "/", key, http.StatusOK)
+		return result
+	}
+	if subject(fresh).CredentialID == "" || subject(chainKey).CredentialID == "" || subject(old).CredentialID != "" {
+		t.Fatal("expected references for mapped Space and Chain keys only")
+	}
+	testReferenceOutbox(t, ctx, db, writer, store, subject(fresh), subject(old), subject(chainKey))
+	assertAuth(old, old)
 
 	// Removing the mapping table must fail reads explicitly, not fall through.
 	// A failed mapping insert must also roll back its preceding tenant insert.

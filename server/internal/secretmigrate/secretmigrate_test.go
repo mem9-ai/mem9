@@ -382,7 +382,7 @@ func TestInspectOutboxPrintsFingerprintsOnly(t *testing.T) {
 		t.Fatalf("Encrypt: %v", err)
 	}
 	db, rec := sqltest.New(t, sqltest.Rule{Match: "SELECT operation_id, tenant_id", Rows: []map[string]driver.Value{{
-		"operation_id": testOperationID, "tenant_id": tenantID, "status": "done", "step": "submit_metering_event",
+		"subject_version": "tenant_id_v1", "operation_id": testOperationID, "tenant_id": tenantID, "status": "done", "step": "submit_metering_event",
 		"phase": "done", "created_at": "2026-11-04 08:00:00", "apiKeySubject": sealed, "event_api_key_subject": legacy,
 	}}})
 	var logs bytes.Buffer
@@ -417,8 +417,8 @@ func TestInspectOutboxByTenantFingerprint(t *testing.T) {
 	for _, tt := range []struct {
 		backend, where, limit string
 	}{
-		{"tidb", "WHERE LEFT(SHA2(tenant_id, 256), 24) = ?)", "LIMIT ?"},
-		{"postgres", "WHERE left(encode(sha256(convert_to(tenant_id, 'UTF8')), 'hex'), 24) = $1)", "LIMIT $2"},
+		{"tidb", "WHERE LEFT(SHA2(tenant_id, 256), 24) = ? OR", "LIMIT ?"},
+		{"postgres", "WHERE left(encode(sha256(convert_to(tenant_id, 'UTF8')), 'hex'), 24) = $1 OR", "LIMIT $3"},
 	} {
 		t.Run(tt.backend, func(t *testing.T) {
 			db, rec := sqltest.New(t)
@@ -430,7 +430,7 @@ func TestInspectOutboxByTenantFingerprint(t *testing.T) {
 			if len(stmts) != 1 || !strings.Contains(stmts[0].Query, tt.where) || !strings.HasSuffix(stmts[0].Query, tt.limit) {
 				t.Fatalf("inspect statements = %+v", stmts)
 			}
-			if stmts[0].Args[0] != "0123456789abcdef01234567" || stmts[0].Args[1] != int64(7) {
+			if stmts[0].Args[0] != "0123456789abcdef01234567" || stmts[0].Args[1] != "sha256:0123456789abcdef01234567" || stmts[0].Args[2] != int64(7) {
 				t.Fatalf("inspect args = %+v", stmts[0].Args)
 			}
 		})
@@ -439,7 +439,7 @@ func TestInspectOutboxByTenantFingerprint(t *testing.T) {
 
 func TestInspectOutboxReportsUndecryptableSubjects(t *testing.T) {
 	db, _ := sqltest.New(t, sqltest.Rule{Match: "SELECT operation_id, tenant_id", Rows: []map[string]driver.Value{{
-		"operation_id": testOperationID, "tenant_id": "t", "status": "pending", "step": "commit_reservation",
+		"subject_version": "tenant_id_v1", "operation_id": testOperationID, "tenant_id": "t", "status": "pending", "step": "commit_reservation",
 		"phase": "commit_pending", "created_at": nil, "apiKeySubject": "enc:v9:unknown", "event_api_key_subject": nil,
 	}}})
 	var logs bytes.Buffer

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/qiffang/mnemos/server/internal/credentials"
 	"github.com/qiffang/mnemos/server/internal/encrypt"
 	"github.com/qiffang/mnemos/server/internal/secrets"
 )
@@ -49,7 +50,7 @@ func (s *fakeWorkerStore) DeferPending(_ context.Context, operationID string, _ 
 	return nil
 }
 
-func (s *fakeWorkerStore) DecryptAPIKeySubjects(context.Context, *outboxPayload) error {
+func (s *fakeWorkerStore) ResolveSubject(context.Context, outboxRow, *outboxPayload) error {
 	return nil
 }
 
@@ -259,5 +260,29 @@ func TestWorkerDecryptFailureDoesNotSendStoredValue(t *testing.T) {
 	}
 	if strings.Contains(rec.execs[0].query, stored) {
 		t.Fatal("retry query leaked stored value")
+	}
+}
+
+func TestWorkerNeverSubstitutesAKeyForAnUnresolvedReference(t *testing.T) {
+	for _, tc := range []struct{ name, version, payload string }{
+		{"missing ID", credentials.SpaceKeyVersion, `{}`},
+		{"unavailable binding", credentials.ChainBindingVersion, `{"credentialId":"missing"}`},
+		{"mixed payload", credentials.SpaceKeyVersion, `{"credentialId":"missing","event":{"apiKeySubject":"inline"}}`},
+		{"legacy row with internal ID", subjectVersionTenantIDV1, `{}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := &recordingStore{}
+			store := NewSQLStore(newRecordingDB(t, rec), "tidb")
+			quota, writer := &fakeQuotaClient{}, &captureWriter{}
+			worker := NewWorker(store, quota, writer, nil)
+			worker.processRow(t.Context(), outboxRow{
+				OperationID: "op", TenantID: credentials.NewTenantID(), SubjectVersion: tc.version,
+				Step: outboxStepCommitReservation, Phase: outboxPhaseCommitPending, PayloadJSON: []byte(tc.payload),
+			})
+			if len(quota.finalizeSubjects) != 0 || len(writer.events) != 0 ||
+				len(rec.execs) != 1 || !strings.Contains(rec.execs[0].query, "attempt_count = attempt_count + 1") {
+				t.Fatal("expected only a retry, without quota or metering delivery")
+			}
+		})
 	}
 }

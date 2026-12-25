@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/qiffang/mnemos/server/internal/credentials"
 	"github.com/qiffang/mnemos/server/internal/domain"
 	"github.com/qiffang/mnemos/server/internal/logsafe"
 	"github.com/qiffang/mnemos/server/internal/runtimeusage"
@@ -160,13 +161,14 @@ func subjectFromAuth(auth *domain.AuthInfo) runtimeusage.Subject {
 	if subject == "" && auth.Chain != nil {
 		subject = auth.Chain.APIKey
 	}
-	if subject == "" {
+	if subject == "" && !credentials.IsInternalTenantID(auth.TenantID) {
 		subject = auth.TenantID
 	}
 	return runtimeusage.Subject{
 		TenantID:      auth.TenantID,
 		ClusterID:     auth.ClusterID,
 		APIKeySubject: subject,
+		CredentialID:  auth.CredentialID,
 		AgentName:     auth.AgentName,
 	}
 }

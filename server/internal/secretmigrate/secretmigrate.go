@@ -18,6 +18,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/qiffang/mnemos/server/internal/credentials"
 	"github.com/qiffang/mnemos/server/internal/encrypt"
 	"github.com/qiffang/mnemos/server/internal/logsafe"
 	"github.com/qiffang/mnemos/server/internal/secrets"
@@ -58,6 +59,7 @@ type Deps struct {
 	DB          *sql.DB
 	Backend     string
 	Protector   *secrets.Protector
+	Credentials *credentials.Store
 	WriteFormat string
 }
 
@@ -602,39 +604,62 @@ func inspectOutbox(ctx context.Context, deps Deps, opts Options, logger *slog.Lo
 		return errors.New("query outbox rows failed")
 	}
 	defer rows.Close()
-	encryptor := deps.Protector.For(secrets.FieldOutboxAPIKeySubject)
-	var found, undecryptable int
+	// Release the result set before resolving any references on the same pool.
+	type inspection struct {
+		operationID, tenantID, status, step, phase, version string
+		createdAt, subject, eventSubject, credentialID      sql.NullString
+	}
+	var selected []inspection
 	for rows.Next() {
-		var operationID, tenantID, status, step, phase string
-		var createdAt, subject, eventSubject sql.NullString
-		if err := rows.Scan(&operationID, &tenantID, &status, &step, &phase, &createdAt, &subject, &eventSubject); err != nil {
+		var r inspection
+		if err := rows.Scan(&r.operationID, &r.tenantID, &r.status, &r.step, &r.phase, &r.createdAt, &r.subject, &r.eventSubject, &r.version, &r.credentialID); err != nil {
 			return errors.New("read outbox row failed")
 		}
-		found++
-		subjectFingerprint, subjectFormat := inspectSubject(ctx, encryptor, nullStringValue(subject))
-		eventFingerprint, eventFormat := inspectSubject(ctx, encryptor, nullStringValue(eventSubject))
+		selected = append(selected, r)
+	}
+	if err := rows.Err(); err != nil {
+		return errors.New("read outbox rows failed")
+	}
+
+	encryptor := deps.Protector.For(secrets.FieldOutboxAPIKeySubject)
+	var undecryptable int
+	for _, r := range selected {
+		tenant := logsafe.TenantID(r.tenantID)
+		var subjectFingerprint, subjectFormat, eventFingerprint, eventFormat string
+		if r.version == "tenant_id_v1" && !r.credentialID.Valid {
+			subjectFingerprint, subjectFormat = inspectSubject(ctx, encryptor, nullStringValue(r.subject))
+			eventFingerprint, eventFormat = inspectSubject(ctx, encryptor, nullStringValue(r.eventSubject))
+		} else {
+			if tenantFingerprintPattern.MatchString(r.tenantID) {
+				tenant = r.tenantID
+			}
+			eventFormat = "absent"
+			key, err := deps.Credentials.ResolveReference(ctx, r.version, r.credentialID.String, r.tenantID)
+			if err != nil || r.subject.Valid || r.eventSubject.Valid {
+				subjectFormat = "undecryptable"
+			} else {
+				subjectFingerprint, subjectFormat = logsafe.TenantID(key), r.version
+			}
+		}
 		for _, format := range []string{subjectFormat, eventFormat} {
 			if format == "undecryptable" {
 				undecryptable++
 			}
 		}
 		logger.Info("outbox subject inspection",
-			"operation_id", operationID,
-			"tenant", logsafe.TenantID(tenantID),
-			"status", status,
-			"step", step,
-			"phase", phase,
-			"created_at", nullStringValue(createdAt),
+			"operation_id", r.operationID,
+			"tenant", tenant,
+			"status", r.status,
+			"step", r.step,
+			"phase", r.phase,
+			"created_at", nullStringValue(r.createdAt),
 			"subject", subjectFingerprint,
 			"subject_format", subjectFormat,
 			"event_subject", eventFingerprint,
 			"event_subject_format", eventFormat,
 		)
 	}
-	if err := rows.Err(); err != nil {
-		return errors.New("read outbox rows failed")
-	}
-	logger.Info("outbox subject inspection summary", "rows", found, "undecryptable", undecryptable)
+	logger.Info("outbox subject inspection summary", "rows", len(selected), "undecryptable", undecryptable)
 	if undecryptable > 0 {
 		return errors.New("some outbox subjects could not be decrypted")
 	}
@@ -660,18 +685,20 @@ func inspectSubject(ctx context.Context, encryptor encrypt.Encryptor, stored str
 
 func inspectOutboxSQL(deps Deps, opts Options) (string, []any) {
 	extracts := outboxExtracts(deps)
-	inner := "SELECT operation_id, tenant_id, status, step, phase, created_at, " + extracts[0] + " AS apiKeySubject, " + extracts[1] + " AS event_api_key_subject FROM runtime_usage_outbox WHERE "
+	ref := "JSON_UNQUOTE(JSON_EXTRACT(payload_json, '$.credentialId'))"
+	fingerprint := "LEFT(SHA2(tenant_id, 256), 24)"
+	if postgresBackend(deps.Backend) {
+		ref = "payload_json->>'credentialId'"
+		fingerprint = "left(encode(sha256(convert_to(tenant_id, 'UTF8')), 'hex'), 24)"
+	}
+	inner := "SELECT operation_id, tenant_id, status, step, phase, created_at, " + extracts[0] + " AS apiKeySubject, " + extracts[1] + " AS event_api_key_subject, subject_version, " + ref + " AS credential_id FROM runtime_usage_outbox WHERE "
+	args := []any{opts.OperationID}
 	if opts.OperationID != "" {
 		inner += "operation_id = ?"
-	} else if postgresBackend(deps.Backend) {
-		inner += "left(encode(sha256(convert_to(tenant_id, 'UTF8')), 'hex'), 24) = ?"
 	} else {
-		inner += "LEFT(SHA2(tenant_id, 256), 24) = ?"
+		inner += fingerprint + " = ? OR (subject_version <> 'tenant_id_v1' AND tenant_id = ?)"
+		args = []any{strings.TrimPrefix(opts.TenantFingerprint, "sha256:"), opts.TenantFingerprint}
 	}
-	query := "SELECT operation_id, tenant_id, status, step, phase, created_at, apiKeySubject, event_api_key_subject FROM (" + inner + ") AS extracted ORDER BY created_at DESC LIMIT ?"
-	selector := opts.OperationID
-	if selector == "" {
-		selector = strings.TrimPrefix(opts.TenantFingerprint, "sha256:")
-	}
-	return placeholder(deps, query), []any{selector, opts.Limit}
+	query := "SELECT operation_id, tenant_id, status, step, phase, created_at, apiKeySubject, event_api_key_subject, subject_version, credential_id FROM (" + inner + ") AS extracted ORDER BY created_at DESC LIMIT ?"
+	return placeholder(deps, query), append(args, opts.Limit)
 }

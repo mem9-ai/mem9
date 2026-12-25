@@ -424,6 +424,7 @@ func (m *manager) recordConsoleMetering(lease *OperationLease, event MeteringEve
 		AgentID:       event.AgentName,
 		OperationID:   lease.OperationID,
 		APIKeySubject: lease.Subject.APIKeySubject,
+		CredentialID:  lease.Subject.CredentialID,
 		EventType:     event.EventType,
 		Meter:         event.Meter,
 		Units:         event.Units,

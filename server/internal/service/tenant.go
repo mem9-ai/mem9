@@ -106,15 +106,11 @@ func (s *TenantService) ResolveAPIKeyStatus(ctx context.Context, apiKey string) 
 		return APIKeyStatusResult{}, fmt.Errorf("tenant repository not configured")
 	}
 
-	tenantID := apiKey
-	if s.credentials != nil {
-		var err error
-		tenantID, err = s.credentials.LookupTenantID(ctx, apiKey)
-		if err != nil {
-			return APIKeyStatusResult{}, err
-		}
+	mapping, err := s.credentials.Lookup(ctx, apiKey)
+	if err != nil {
+		return APIKeyStatusResult{}, err
 	}
-	t, err := s.tenants.GetByID(ctx, tenantID)
+	t, err := s.tenants.GetByID(ctx, mapping.TenantID)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
 			return APIKeyStatusResult{}, domain.ErrNotFound

@@ -344,6 +344,15 @@ Metering location is configured as a single destination URL. Supported schemes a
 | `MNEMO_METERING_URL` | No | — | Metering destination URL. Supported forms: `s3://<bucket>/<prefix>/`, `http://...`, or `https://...`. If empty, the writer stays disabled even when `MNEMO_METERING_ENABLED=true` |
 | `MNEMO_METERING_FLUSH_INTERVAL` | No | `10s` | In-memory batch flush interval for the metering writer |
 
+#### Space credentials
+
+`MNEMO_SPACE_CREDENTIAL_WRITES` controls runtime usage outbox writes. All modes read both old and new records. No schema change is needed.
+
+1. Deploy this version in `legacy` (default) to **all** API servers and outbox workers sharing the database. Older workers mark unknown subject versions as failed.
+2. Set `references` to store the Space credential ID or Chain binding ID. Verify commit, release and metering retries with `inspect-outbox`. A legacy Space missing a mapping gets one on its first outbox write. Authentication stays read-only.
+
+Keep the upgraded readers, credential rows, Chain bindings and required key versions available. Never roll back to a pre-upgrade binary after enabling writes.
+
 #### Runtime Usage Quota And Metering
 
 Runtime usage is disabled by default. When enabled, the server reserves quota before memory recall/write operations, releases reservations after failed operations, commits reservations after successful operations, and sends console metering events to the runtime usage service. This path uses `MNEMO_RUNTIME_USAGE_BASE_URL` and does not use `MNEMO_METERING_URL`.
@@ -418,11 +427,11 @@ mnemo-server migrate-secrets --mode=backfill
 mnemo-server migrate-secrets --mode=verify
 ```
 
-`--fields` limits the run to the exact field constants, `--batch-size` controls keyset page size, `--pause` adds a delay between batches, and `--max-rows` caps rows updated per field for a trial run. Recommended order is `dry-run` → `backfill --max-rows=10` → `backfill` → `verify`. Runtime-usage outbox rows keep their `apiKeySubject` values in every status, including `done`, for troubleshooting; `backfill` encrypts them like the other fields.
+`--fields` limits the run to the exact field constants, `--batch-size` controls keyset page size, `--pause` adds a delay between batches, and `--max-rows` caps rows updated per field for a trial run. Recommended order is `dry-run` → `backfill --max-rows=10` → `backfill` → `verify`. Legacy outbox rows retain their `apiKeySubject` values for troubleshooting, including after completion. Backfill encrypts these fields and skips reference-only rows. Reference rows store a fingerprint for legacy tenant IDs and omit matching cluster IDs. Failed lookups or decryption errors trigger a retry without sending a substitute key.
 
 `backfill` is refused unless the shared configuration already sets `MNEMO_ENCRYPT_WRITE_FORMAT=enc_v1`; switch the servers first, so every instance reads `enc_v1` before rows are rewritten. Each row is decrypted, re-encrypted with its field's kid and checked before a compare-and-swap update, so a concurrent server write wins and re-runs only touch rows still in the legacy format. `verify` exits non-zero while legacy values or undecryptable `enc:` values remain. The migration needs the same database environment and the keyring mounted through `MNEMO_SPACE_CREDENTIAL_KEYRING_FILE`; it never starts the HTTP server or background workers. It only reports aggregate integer counters, not row IDs or secret values.
 
-To find out which key a runtime-usage outbox row belongs to, use the read-only `inspect-outbox` mode. Select one row by `--operation-id`, or the newest rows of a tenant by `--tenant-fingerprint` (the `sha256:` value the server logs as `tenant_id`; `--limit` defaults to 20, at most 200). It decrypts the subjects in memory and prints, per row, the operation id, status, step, timestamps and `sha256:` fingerprints of the tenant and both subjects, never a key or ciphertext. To match a known key, compare its fingerprint, computed locally with `printf %s "$KEY" | shasum -a 256 | cut -c1-24`, prefixed with `sha256:`. It does not need `secret_field_kids`.
+To find out which key a runtime-usage outbox row belongs to, use the read-only `inspect-outbox` mode. Select one row by `--operation-id`, or the newest rows of a tenant by `--tenant-fingerprint` (the `sha256:` value the server logs as `tenant_id`; `--limit` defaults to 20, at most 200). It resolves references or decrypts inline subjects in memory and prints only operation metadata and `sha256:` fingerprints. To match a known key, compare its fingerprint, computed locally with `printf %s "$KEY" | shasum -a 256 | cut -c1-24`, prefixed with `sha256:`. It does not need `secret_field_kids`.
 
 ```bash
 mnemo-server migrate-secrets --mode=inspect-outbox --tenant-fingerprint=sha256:<24 hex> --limit=20

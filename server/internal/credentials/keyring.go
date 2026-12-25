@@ -186,3 +186,23 @@ func (k *Keyring) seal(id, key string) (string, error) {
 	encoded, err := json.Marshal(envelope{1, k.EncryptionKID, base64.StdEncoding.EncodeToString(nonce), base64.StdEncoding.EncodeToString(data)})
 	return string(encoded), err
 }
+
+func (k *Keyring) open(id, stored string) (string, error) {
+	var e envelope
+	if json.Unmarshal([]byte(stored), &e) != nil || e.Version != 1 {
+		return "", errors.New("invalid credential envelope")
+	}
+	nonce, err := base64.StdEncoding.DecodeString(e.Nonce)
+	if err != nil || len(nonce) != 12 {
+		return "", errors.New("invalid credential nonce")
+	}
+	data, err := base64.StdEncoding.DecodeString(e.Ciphertext)
+	if err != nil {
+		return "", errors.New("invalid credential ciphertext")
+	}
+	plain, err := k.OpenWithAAD(e.KID, []byte("mem9-api-key:v1:"+id), append(nonce, data...))
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}

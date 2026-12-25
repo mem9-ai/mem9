@@ -12,19 +12,32 @@ import (
 	"github.com/qiffang/mnemos/server/internal/domain"
 )
 
-// Store adds credential mappings without changing tenant IDs or existing keys.
+// WriteMode affects only new work. Readers support all formats during a rollout.
+type WriteMode string
+
+const (
+	WriteLegacy     WriteMode = "legacy"
+	WriteReferences WriteMode = "references"
+)
+
+// Store resolves client Space keys to control-plane tenant identities.
 type Store struct {
-	db      *sql.DB
-	backend string
-	keys    *Keyring
+	db        *sql.DB
+	backend   string
+	keys      *Keyring
+	writeMode WriteMode
 }
 
-func New(db *sql.DB, backend, secretFile string) (*Store, error) {
+func New(db *sql.DB, backend, secretFile string, mode WriteMode) (*Store, error) {
 	keys, err := LoadKeyring(secretFile)
 	if err != nil {
 		return nil, err
 	}
-	return &Store{db: db, backend: backend, keys: keys}, nil
+	return &Store{db: db, backend: backend, keys: keys, writeMode: mode}, nil
+}
+
+func (s *Store) WritesReferences() bool {
+	return s != nil && s.writeMode == WriteReferences
 }
 
 // Keyring returns the keyring loaded for credential storage.
@@ -60,30 +73,50 @@ func (s *Store) CheckSchema(ctx context.Context) error {
 	return rows.Close()
 }
 
-// LookupTenantID only falls back on a missing mapping, never on a query error.
-// Tenant IDs remain valid API keys, including after a mapping is registered.
-func (s *Store) LookupTenantID(ctx context.Context, key string) (string, error) {
-	for _, version := range s.keys.versions() {
-		var tenantID string
-		err := s.db.QueryRowContext(ctx, s.query("SELECT tenant_id FROM space_keys WHERE hash_version = ? AND key_hash = ?"), version, s.keys.digest(version, key)).Scan(&tenantID)
-		if err == nil {
-			return tenantID, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return "", errors.New("credential lookup failed")
-		}
-	}
-	return key, nil
+type Mapping struct {
+	ID       string // Empty only for legacy tenants without a mapping.
+	TenantID string
 }
 
-// CreateTenant atomically adds the tenant and its redundant credential record.
-// The provider-issued tenant ID is still the API key returned to the client.
-func (s *Store) CreateTenant(ctx context.Context, t *domain.Tenant) error {
-	id := uuid.NewString()
-	sealed, err := s.keys.seal(id, t.ID)
-	if err != nil {
-		return err
+// Lookup accepts a Space key, never an internal tenant ID. Only an exact,
+// unmapped legacy identity can fall back after all key versions miss.
+func (s *Store) Lookup(ctx context.Context, key string) (Mapping, error) {
+	key = strings.TrimSpace(key)
+	if key == "" || IsInternalTenantID(key) {
+		return Mapping{}, domain.ErrNotFound
 	}
+	if s == nil {
+		return Mapping{TenantID: key}, nil
+	}
+	var m Mapping
+	for _, version := range s.keys.versions() {
+		err := s.db.QueryRowContext(ctx, s.query("SELECT id, tenant_id FROM space_keys WHERE hash_version = ? AND key_hash = ?"), version, s.keys.digest(version, key)).Scan(&m.ID, &m.TenantID)
+		if err == nil {
+			if m.ID == "" || m.TenantID == "" {
+				return Mapping{}, errors.New("invalid credential mapping")
+			}
+			return m, nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return Mapping{}, errors.New("credential lookup failed")
+		}
+	}
+
+	// Compare the stored bytes too, since the database may use a
+	// case-insensitive or space-insensitive collation.
+	err := s.db.QueryRowContext(ctx, s.query(`SELECT t.id FROM tenants t
+LEFT JOIN space_keys k ON k.tenant_id = t.id WHERE t.id = ? AND k.id IS NULL`), key).Scan(&m.TenantID)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && m.TenantID != key) {
+		return Mapping{}, domain.ErrNotFound
+	}
+	if err != nil {
+		return Mapping{}, errors.New("legacy credential lookup failed")
+	}
+	return m, nil
+}
+
+// CreateTenant registers the tenant and its client key in one transaction.
+func (s *Store) CreateTenant(ctx context.Context, t *domain.Tenant) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return errors.New("begin tenant registration failed")
@@ -97,14 +130,31 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIM
 	if err != nil {
 		return errors.New("tenant registration failed")
 	}
-	if _, err := tx.ExecContext(ctx, s.query("INSERT INTO space_keys (id, hash_version, key_hash, encrypted_key, tenant_id) VALUES (?, ?, ?, ?, ?)"),
-		id, s.keys.HashVersion, s.keys.digest(s.keys.HashVersion, t.ID), sealed, t.ID); err != nil {
-		return errors.New("tenant credential registration failed")
+	if _, err := s.insertKey(ctx, tx, t.ID, t.ID); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return errors.New("commit tenant registration failed")
 	}
 	return nil
+}
+
+type keyExecer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func (s *Store) insertKey(ctx context.Context, db keyExecer, tenantID, apiKey string) (string, error) {
+	id := uuid.NewString()
+	sealed, err := s.keys.seal(id, apiKey)
+	if err != nil {
+		return "", err
+	}
+	_, err = db.ExecContext(ctx, s.query("INSERT INTO space_keys (id, hash_version, key_hash, encrypted_key, tenant_id) VALUES (?, ?, ?, ?, ?)"),
+		id, s.keys.HashVersion, s.keys.digest(s.keys.HashVersion, apiKey), sealed, tenantID)
+	if err != nil {
+		return "", errors.New("tenant credential registration failed")
+	}
+	return id, nil
 }
 
 func optionalString(value string) sql.NullString {

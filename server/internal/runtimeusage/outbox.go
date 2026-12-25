@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
+	"github.com/qiffang/mnemos/server/internal/credentials"
+	"github.com/qiffang/mnemos/server/internal/domain"
 	"github.com/qiffang/mnemos/server/internal/encrypt"
 	"github.com/qiffang/mnemos/server/internal/metering"
 )
@@ -34,6 +37,7 @@ const (
 )
 
 type outboxPayload struct {
+	CredentialID  string                 `json:"credentialId,omitempty"`
 	APIKeySubject string                 `json:"apiKeySubject,omitempty"`
 	Meter         string                 `json:"meter,omitempty"`
 	Units         int64                  `json:"units,omitempty"`
@@ -70,6 +74,7 @@ type SQLStore struct {
 	db                  *sql.DB
 	backend             string
 	apiKeySubjectCipher encrypt.Encryptor
+	credentials         *credentials.Store
 	now                 func() time.Time
 }
 
@@ -83,6 +88,11 @@ func NewSQLStore(db *sql.DB, backend string, apiKeySubjectCipher ...encrypt.Encr
 		store.apiKeySubjectCipher = apiKeySubjectCipher[0]
 	}
 	return store
+}
+
+func (s *SQLStore) WithCredentials(store *credentials.Store) *SQLStore {
+	s.credentials = store
+	return s
 }
 
 func (s *SQLStore) EnsureSchema(ctx context.Context) error {
@@ -240,19 +250,21 @@ func (s *SQLStore) UpsertMeteringPending(ctx context.Context, evt metering.Event
 	if s == nil || s.db == nil {
 		return nil
 	}
-	storedPayload, err := s.marshalStoredPayload(ctx, meteringPendingPayload(evt))
+	stored, err := s.encodeRow(ctx, Subject{
+		TenantID: evt.TenantID, ClusterID: evt.ClusterID, APIKeySubject: evt.APIKeySubject, CredentialID: evt.CredentialID,
+	}, meteringPendingPayload(evt))
 	if err != nil {
 		return err
 	}
 	reason := "different payload hash for existing metering operation"
 	_, err = s.db.ExecContext(ctx, s.placeholder(s.meteringPendingUpsertSQL()),
 		evt.OperationID,
-		evt.TenantID,
-		nullableString(evt.ClusterID),
-		subjectVersionTenantIDV1,
+		stored.TenantID,
+		nullableString(stored.ClusterID),
+		stored.SubjectVersion,
 		outboxStepSubmitMetering,
 		outboxPhaseMeteringPending,
-		string(storedPayload),
+		string(stored.PayloadJSON),
 		payloadHash,
 		outboxStatusPending,
 		reason,
@@ -289,18 +301,18 @@ func (s *SQLStore) storeOperation(ctx context.Context, lease *OperationLease, st
 	if err != nil {
 		return err
 	}
-	payloadJSON, err := s.marshalStoredPayload(ctx, payload)
+	stored, err := s.encodeRow(ctx, lease.Subject, payload)
 	if err != nil {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, s.placeholder(s.operationUpsertSQL()),
 		lease.OperationID,
-		lease.Subject.TenantID,
-		nullableString(lease.Subject.ClusterID),
-		subjectVersionTenantIDV1,
+		stored.TenantID,
+		nullableString(stored.ClusterID),
+		stored.SubjectVersion,
 		step,
 		phase,
-		string(payloadJSON),
+		string(stored.PayloadJSON),
 		payloadHash,
 		nullableTime(expiresAt),
 		outboxStatusPending,
@@ -453,8 +465,7 @@ func (s *SQLStore) updateStatus(ctx context.Context, operationID, status, phase,
 	if status == outboxStatusDone {
 		lastError = sql.NullString{}
 	}
-	// Done rows keep their (encrypted) API key subjects for troubleshooting;
-	// see migrate-secrets inspect-outbox.
+	// Done rows retain their credential references or legacy subjects for troubleshooting.
 	query := `UPDATE runtime_usage_outbox
 SET status = ?, phase = ?, last_error = ?, updated_at = CURRENT_TIMESTAMP
 WHERE operation_id = ?`
@@ -534,16 +545,44 @@ func meteringPendingPayload(evt metering.Event) outboxPayload {
 	}
 }
 
-func (s *SQLStore) marshalStoredPayload(ctx context.Context, payload outboxPayload) ([]byte, error) {
-	storedPayload := cloneOutboxPayload(payload)
-	if err := s.encryptAPIKeySubjects(ctx, &storedPayload); err != nil {
-		return nil, err
+// encodeRow runs after hashing the original operation. A replay carrying
+// a reference must never downgrade it, even on an instance in legacy mode.
+func (s *SQLStore) encodeRow(ctx context.Context, subject Subject, payload outboxPayload) (outboxRow, error) {
+	row := outboxRow{TenantID: subject.TenantID, ClusterID: subject.ClusterID, SubjectVersion: subjectVersionTenantIDV1}
+	if subject.CredentialID != "" || s.credentials.WritesReferences() || credentials.IsInternalTenantID(subject.TenantID) {
+		id := subject.CredentialID
+		if id == "" {
+			if s.credentials == nil {
+				return outboxRow{}, errors.New("missing credential store")
+			}
+			var err error
+			id, err = s.credentials.ReferenceForLegacySubject(ctx, subject.APIKeySubject, subject.TenantID)
+			if err != nil {
+				return outboxRow{}, err
+			}
+		}
+		row.SubjectVersion = credentials.SpaceKeyVersion
+		if strings.HasPrefix(subject.APIKeySubject, domain.ChainKeyPrefix) {
+			row.SubjectVersion = credentials.ChainBindingVersion
+		}
+		row.TenantID = credentials.OutboxTenantID(subject.TenantID)
+		if row.ClusterID == subject.TenantID || row.ClusterID == subject.APIKeySubject {
+			row.ClusterID = ""
+		}
+		payload.CredentialID = id
+		payload.APIKeySubject = ""
+		if payload.Event != nil {
+			payload.Event.APIKeySubject = ""
+		}
+	} else if err := s.encryptAPIKeySubjects(ctx, &payload); err != nil {
+		return outboxRow{}, err
 	}
-	payloadJSON, err := json.Marshal(storedPayload)
+	data, err := json.Marshal(payload)
 	if err != nil {
-		return nil, fmt.Errorf("marshal runtime usage outbox payload: %w", err)
+		return outboxRow{}, fmt.Errorf("marshal runtime usage outbox payload: %w", err)
 	}
-	return payloadJSON, nil
+	row.PayloadJSON = data
+	return row, nil
 }
 
 func (s *SQLStore) encryptAPIKeySubjects(ctx context.Context, payload *outboxPayload) error {
@@ -568,10 +607,23 @@ func (s *SQLStore) encryptAPIKeySubjects(ctx context.Context, payload *outboxPay
 	return nil
 }
 
-// DecryptAPIKeySubjects decrypts both subject copies before the worker uses
-// either value. A nil encryptor preserves the legacy behavior.
-func (s *SQLStore) DecryptAPIKeySubjects(ctx context.Context, payload *outboxPayload) error {
-	if s == nil || s.apiKeySubjectCipher == nil || payload == nil {
+// ResolveSubject never treats a missing reference as a legacy subject.
+func (s *SQLStore) ResolveSubject(ctx context.Context, row outboxRow, payload *outboxPayload) error {
+	if row.SubjectVersion != subjectVersionTenantIDV1 {
+		if payload.APIKeySubject != "" || (payload.Event != nil && payload.Event.APIKeySubject != "") {
+			return errors.New("mixed outbox credential formats")
+		}
+		key, err := s.credentials.ResolveReference(ctx, row.SubjectVersion, payload.CredentialID, row.TenantID)
+		if err != nil {
+			return err
+		}
+		payload.APIKeySubject = key
+		return nil
+	}
+	if payload.CredentialID != "" {
+		return errors.New("unexpected legacy credential reference")
+	}
+	if s.apiKeySubjectCipher == nil {
 		return nil
 	}
 	topLevel, err := s.apiKeySubjectCipher.Decrypt(ctx, payload.APIKeySubject)
@@ -590,17 +642,6 @@ func (s *SQLStore) DecryptAPIKeySubjects(ctx context.Context, payload *outboxPay
 		payload.Event.APIKeySubject = eventSubject
 	}
 	return nil
-}
-
-func cloneOutboxPayload(payload outboxPayload) outboxPayload {
-	cloned := payload
-	if payload.Event != nil {
-		event := *payload.Event
-		event.MemoryIDs = append([]string(nil), payload.Event.MemoryIDs...)
-		event.Metadata = cloneAnyMap(payload.Event.Metadata)
-		cloned.Event = &event
-	}
-	return cloned
 }
 
 func cloneAnyMap(in map[string]any) map[string]any {

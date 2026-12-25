@@ -83,6 +83,8 @@ type AuthInfo struct {
 	// APIKeySubject is the billing/quota subject passed to runtime usage
 	// service APIs. It must not be logged raw.
 	APIKeySubject string
+	// CredentialID identifies the exact Space key or Chain binding used for billing.
+	CredentialID string
 
 	// Chain is non-nil when X-API-Key resolved to a Space Chain key.
 	Chain *ChainAuth
