@@ -115,6 +115,7 @@ func TestCredentialMappings(t *testing.T) {
 	manager := runtimeusage.NewManager(runtimeusage.Config{Enabled: true}, quota, nil, logger)
 	pass := func(h http.Handler) http.Handler { return h }
 	router := handler.NewServer(svc, nil, "", nil, nil, "", false, service.IngestMode(""), "tidb", logger).
+		WithSpaceRevokeSecret("test-revoke").
 		WithSpaceChainService(service.NewSpaceChainService(chains).WithCredentials(store), 0.8).
 		WithRuntimeUsage(manager).Router(tenantMW, pass, apiMW, pass)
 
@@ -323,6 +324,29 @@ func TestCredentialMappings(t *testing.T) {
 	if _, err := store.ResolveReference(ctx, credentials.SpaceKeyVersion, mapping.ID, fresh); err == nil {
 		t.Fatal("resolved a reference for the wrong tenant")
 	}
+	revoke := func(candidate string, want int) {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodPost, "/internal/v1/spaces/revoke", nil)
+		r.Header.Set("Authorization", "Bearer test-revoke")
+		r.Header.Set("X-API-Key", candidate)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != want || strings.Contains(w.Body.String(), candidate) {
+			t.Fatalf("unexpected revocation response, status %d", w.Code)
+		}
+	}
+	revoke(tenantID, http.StatusNotFound)
+	revoke(chainKey, http.StatusBadRequest)
+	assertAuth(key, tenantID)
+	revoke(key, http.StatusNoContent)
+	revoke(key, http.StatusNoContent)
+	request(t, api, http.MethodGet, "/", chainKey, http.StatusServiceUnavailable)
+	request(t, api, http.MethodGet, "/", key, http.StatusBadRequest)
+	request(t, pathAPI, http.MethodGet, "/"+key, "", http.StatusForbidden)
+	request(t, router, http.MethodGet, "/v1alpha2/status", key, http.StatusNotFound)
+	if resolved, err := store.ResolveReference(ctx, credentials.SpaceKeyVersion, mapping.ID, tenantID); err != nil || resolved != key {
+		t.Fatal("revocation broke an accepted billing reference")
+	}
 	exec(t, ctx, db, "UPDATE space_keys SET encrypted_key=? WHERE id=?", ciphertext, mapping.ID)
 	if _, err := store.ResolveReference(ctx, credentials.SpaceKeyVersion, mapping.ID, tenantID); err == nil {
 		t.Fatal("accepted another credential's ciphertext")
@@ -350,6 +374,13 @@ func TestCredentialMappings(t *testing.T) {
 	}
 	exec(t, ctx, db, "RENAME TABLE space_keys_unavailable TO space_keys")
 	assertAuth(fresh, fresh)
+	unmapped := uuid.NewString()
+	must(t, repo.Create(ctx, &domain.Tenant{ID: unmapped, Name: unmapped, DBHost: "unused", DBPort: 4000, DBUser: "unused", DBPassword: "unused", DBName: "unused", Provider: tenant.StarterProvisionerType, Status: domain.TenantActive}))
+	revoke(unmapped, http.StatusNoContent)
+	request(t, pathAPI, http.MethodGet, "/"+unmapped, "", http.StatusForbidden)
+	revoke(old, http.StatusNoContent)
+	request(t, api, http.MethodGet, "/", old, http.StatusBadRequest)
+	request(t, pathAPI, http.MethodGet, "/"+old, "", http.StatusForbidden)
 	t.Log("verified unchanged keys, transactional mappings, legacy fallback, read-only auth, raw Console subjects, Chain compatibility and transaction rollback")
 }
 

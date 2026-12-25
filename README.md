@@ -360,6 +360,12 @@ Metering location is configured as a single destination URL. Supported schemes a
 
 To pause independent provisioning, return to `references` on the upgraded binary. Keep the upgraded readers, credential rows, Chain bindings and required key versions available. Never roll back to a pre-upgrade binary after enabling writes. Existing Space keys and tenant IDs are unchanged.
 
+#### Service-only Space revocation
+
+Configure a dedicated high-entropy `MNEMO_SPACE_REVOKE_SECRET` on every replica before enabling revocation in a trusted control plane. Keep `POST /internal/v1/spaces/revoke` on a private TLS route. The endpoint requires both the matching bearer credential and a single Space key in `X-API-Key`. An unset secret denies all requests. Never reuse the Chain creation credential.
+
+A successful call returns 204, including retries. Revocation soft-deletes the underlying tenant and blocks subsequent header, path and Chain node access, including for legacy Spaces. Only use it after authorizing deletion of the entire Space. Stored memories and the credential mapping remain available for retention and settlement of previously accepted operations. There is no data purge or automatic undo.
+
 #### Runtime Usage Quota And Metering
 
 Runtime usage is disabled by default. When enabled, the server reserves quota before memory recall/write operations, releases reservations after failed operations, commits reservations after successful operations, and sends console metering events to the runtime usage service. This path uses `MNEMO_RUNTIME_USAGE_BASE_URL` and does not use `MNEMO_METERING_URL`.

@@ -337,3 +337,22 @@ func TestNormalizeUTMParams_WithoutUTMReturnsNil(t *testing.T) {
 		t.Fatalf("normalizeUTMParams() = %#v, want nil", got)
 	}
 }
+
+func TestRevokeSpaceRequiresDedicatedServiceCredential(t *testing.T) {
+	for _, secret := range []string{"", "synthetic-revoke"} {
+		s := (&Server{}).WithSpaceChainCreateGate(true, "synthetic-chain").WithSpaceRevokeSecret(secret)
+		for _, auth := range []string{"", "Bearer ", "Bearer synthetic-chain", "Bearer wrong", "Bearer synthetic-revoke"} {
+			r := httptest.NewRequest(http.MethodPost, "/internal/v1/spaces/revoke", nil)
+			r.Header.Set("Authorization", auth)
+			w := httptest.NewRecorder()
+			s.revokeSpaceKey(w, r)
+			want := http.StatusUnauthorized
+			if secret != "" && auth == "Bearer "+secret {
+				want = http.StatusBadRequest // Missing Space key.
+			}
+			if w.Code != want || strings.Contains(w.Body.String(), "synthetic") {
+				t.Fatalf("unexpected response %d, want %d", w.Code, want)
+			}
+		}
+	}
+}

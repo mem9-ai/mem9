@@ -90,6 +90,18 @@ func (s *TenantService) WithClaimURLEncryptor(enc encrypt.Encryptor) *TenantServ
 	return s
 }
 
+// RevokeSpaceKey invalidates access without dropping stored data or billing references.
+func (s *TenantService) RevokeSpaceKey(ctx context.Context, apiKey string) error {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" || strings.HasPrefix(apiKey, domain.ChainKeyPrefix) {
+		return &domain.ValidationError{Field: "X-API-Key", Message: "expected a Space key"}
+	}
+	if s.credentials == nil {
+		return errors.New("space credential store unavailable")
+	}
+	return s.credentials.Revoke(ctx, apiKey)
+}
+
 // KeyStatus validates a candidate API key against the control-plane tenant row.
 func (s *TenantService) KeyStatus(ctx context.Context, apiKey string) (domain.KeyStatus, error) {
 	result, err := s.ResolveAPIKeyStatus(ctx, apiKey)

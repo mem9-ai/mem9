@@ -120,6 +120,31 @@ LEFT JOIN space_keys k ON k.tenant_id = t.id WHERE t.id = ? AND k.id IS NULL`), 
 	return m, nil
 }
 
+// Revoke soft-deletes the one tenant behind a Space key. Keep its original
+// mapping for retries of accepted work. Both mapped and legacy lookups still
+// resolve after deletion, so a lost response can safely be retried.
+func (s *Store) Revoke(ctx context.Context, key string) error {
+	mapping, err := s.Lookup(ctx, key)
+	if err != nil {
+		return err
+	}
+	result, err := s.db.ExecContext(ctx, s.query(`UPDATE tenants
+SET status = 'deleted', deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+WHERE id = ? AND deleted_at IS NULL`), mapping.TenantID)
+	if err != nil {
+		return errors.New("space revocation failed")
+	}
+	if n, err := result.RowsAffected(); err == nil && n == 1 {
+		return nil
+	}
+	var deleted bool
+	err = s.db.QueryRowContext(ctx, s.query("SELECT deleted_at IS NOT NULL FROM tenants WHERE id = ?"), mapping.TenantID).Scan(&deleted)
+	if err != nil || !deleted {
+		return errors.New("could not confirm space revocation")
+	}
+	return nil
+}
+
 // CreateTenant registers the tenant and its client key in one transaction.
 func (s *Store) CreateTenant(ctx context.Context, t *domain.Tenant, apiKey string) error {
 	tx, err := s.db.BeginTx(ctx, nil)

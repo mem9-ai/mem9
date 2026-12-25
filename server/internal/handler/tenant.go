@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -31,6 +33,24 @@ type keyStatusResponse struct {
 type apiKeyStatusResolution struct {
 	Status domain.KeyStatus
 	Auth   *domain.AuthInfo
+}
+
+func (s *Server) revokeSpaceKey(w http.ResponseWriter, r *http.Request) {
+	token, ok := bearerToken(r.Header.Get("Authorization"))
+	digest := sha256.Sum256([]byte(token))
+	if !ok || len(r.Header.Values("Authorization")) != 1 || subtle.ConstantTimeCompare(digest[:], s.spaceRevokeDigest[:]) != 1 {
+		respondError(w, http.StatusUnauthorized, "invalid service credential")
+		return
+	}
+	if len(r.Header.Values("X-API-Key")) != 1 {
+		respondError(w, http.StatusBadRequest, "expected one Space key")
+		return
+	}
+	if err := s.tenant.RevokeSpaceKey(r.Context(), r.Header.Get("X-API-Key")); err != nil {
+		s.handleError(r.Context(), w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) provisionMem9s(w http.ResponseWriter, r *http.Request) {
