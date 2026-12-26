@@ -326,6 +326,7 @@ func main() {
 	srv := handler.NewServer(tenantSvc, uploadTaskRepo, cfg.UploadDir, embedder, llmClient, cfg.EmbedAutoModel, cfg.FTSEnabled, service.IngestMode(cfg.IngestMode), cfg.DBBackend, logger).
 		WithProvisionRateLimit(provisionRL.ProvisionMiddleware()).
 		WithSpaceChainService(spaceChainSvc, cfg.ChainRecallStopScore).
+		WithSpaceRevokeSecret(cfg.SpaceRevokeSecret).
 		WithSpaceChainCreateGate(cfg.SpaceChainCreateSecretRequired, cfg.SpaceChainCreateSecret).
 		WithMetering(meteringWriter).
 		WithRuntimeUsage(runtimeUsageManager).

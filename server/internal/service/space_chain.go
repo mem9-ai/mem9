@@ -157,6 +157,24 @@ func (s *SpaceChainService) AuthorizeManagement(ctx context.Context, chainID, ke
 	return chain, nil
 }
 
+// AuthorizeDeletion also recognizes a retry after the Chain was soft-deleted.
+// Only the same Chain's enabled management binding can confirm this tombstone.
+// All other operations continue to require an active Chain.
+func (s *SpaceChainService) AuthorizeDeletion(ctx context.Context, chainID, key string) (*domain.SpaceChain, error) {
+	chain, err := s.AuthorizeManagement(ctx, chainID, key)
+	if !errors.Is(err, domain.ErrNotFound) {
+		return chain, err
+	}
+	deleted, err := s.chains.GetByID(ctx, chainID)
+	if err != nil {
+		return nil, err
+	}
+	if deleted.ID != chainID || deleted.DeletedAt == nil || requireManagementKey(deleted, strings.TrimSpace(key)) != nil {
+		return nil, domain.ErrNotFound
+	}
+	return deleted, nil
+}
+
 // GetByManagementKey is the lookup by key for callers that administer the
 // chain: the key must belong to a management binding.
 func (s *SpaceChainService) GetByManagementKey(ctx context.Context, key string) (*domain.SpaceChain, error) {

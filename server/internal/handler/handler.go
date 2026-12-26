@@ -57,6 +57,7 @@ type Server struct {
 	recallRequestTimeout  time.Duration
 	recallResponseReserve time.Duration
 	provisionRateLimit    func(http.Handler) http.Handler
+	spaceRevokeDigest     [sha256.Size]byte
 	// chainCreateGateRequired is the create gate switch for POST /v1alpha2/space-chains.
 	// Only a digest of the create secret is kept.
 	chainCreateGateRequired bool
@@ -99,6 +100,12 @@ func (s *Server) WithSpaceChainService(chains *service.SpaceChainService, stopSc
 	if stopScore >= 0 {
 		s.chainRecallStopScore = stopScore
 	}
+	return s
+}
+
+// WithSpaceRevokeSecret enables service-only revocation. An empty secret disables it.
+func (s *Server) WithSpaceRevokeSecret(secret string) *Server {
+	s.spaceRevokeDigest = sha256.Sum256([]byte(strings.TrimSpace(secret)))
 	return s
 }
 
@@ -266,6 +273,8 @@ func (s *Server) Router(
 		provision = s.provisionRateLimit(provision)
 	}
 	r.Method(http.MethodPost, "/v1alpha1/mem9s", provision)
+
+	r.Post("/internal/v1/spaces/revoke", s.revokeSpaceKey)
 
 	// Key status validates X-API-Key against control-plane state only.
 	r.Get("/v1alpha2/status", s.getKeyStatus)

@@ -152,6 +152,7 @@ type Config struct {
 
 	CORSAllowedOrigins []string
 
+	SpaceRevokeSecret string `json:"-"`
 	// SpaceChainCreateSecretRequired turns on the create gate: POST
 	// /v1alpha2/space-chains then needs "Authorization: Bearer <secret>".
 	// Off by default; when off, the Authorization header is not looked at.
@@ -291,6 +292,7 @@ func Load() (*Config, error) {
 		AutoSpendLimitCooldown:           envDuration("MNEMO_AUTO_SPEND_LIMIT_COOLDOWN", 1*time.Hour),
 		UTMEnabled:                       envBool("MNEMO_UTM_ENABLED", false),
 		CORSAllowedOrigins:               parseCSV(envOr("MNEMO_CORS_ALLOWED_ORIGINS", defaultCORSAllowedOrigins(env))),
+		SpaceRevokeSecret:                strings.TrimSpace(os.Getenv("MNEMO_SPACE_REVOKE_SECRET")),
 		SpaceChainCreateSecretRequired:   spaceChainCreateSecretRequired,
 		SpaceChainCreateSecret:           strings.TrimSpace(os.Getenv("MNEMO_SPACE_CHAIN_CREATE_SECRET")),
 	}

@@ -144,7 +144,7 @@ Space Chains let you compose ordered multi-space recall and routing pipelines. E
 | `GET` | `/v1alpha2/space-chains/by-key` | Look up a Space Chain by its management key. Requires the management key in `X-API-Key`; a memory key gets `401` |
 | `GET` | `/v1alpha2/space-chains/{chainID}` | Get Space Chain details. Requires the management key |
 | `PATCH` | `/v1alpha2/space-chains/{chainID}` | Update Space Chain name/description. Requires the management key |
-| `DELETE` | `/v1alpha2/space-chains/{chainID}` | Soft-delete a Space Chain. Requires the management key |
+| `DELETE` | `/v1alpha2/space-chains/{chainID}` | Soft-delete a Space Chain. Retrying with an enabled management key for that same deleted Chain returns 204. Other operations still require a live Chain |
 | `GET` | `/v1alpha2/space-chains/{chainID}/nodes` | List all nodes in the chain (ordered by position). Requires the management key |
 | `PUT` | `/v1alpha2/space-chains/{chainID}/nodes` | Replace all nodes in the chain (full replacement). Requires the management key |
 | `PUT` | `/v1alpha2/space-chains/{chainID}/nodes/{nodeID}/routing-policy` | Update routing policy for a specific chain node. Requires the management key |
@@ -359,6 +359,12 @@ Metering location is configured as a single destination URL. Supported schemes a
 3. Set `independent`. Verify a new Space through the header and legacy path APIs and add it to a Chain alongside an existing Space. The `id` response, `X-API-Key`, legacy path parameter and Chain node input `tenant_id` all carry the **client key**. The new tenant ID is a compact UUID with a reserved `tnt_` prefix. It cannot authenticate, even if its mapping goes missing.
 
 To pause independent provisioning, return to `references` on the upgraded binary. Keep the upgraded readers, credential rows, Chain bindings and required key versions available. Never roll back to a pre-upgrade binary after enabling writes. Existing Space keys and tenant IDs are unchanged.
+
+#### Service-only Space revocation
+
+Configure a dedicated high-entropy `MNEMO_SPACE_REVOKE_SECRET` on every replica before enabling revocation in a trusted control plane. Keep `POST /internal/v1/spaces/revoke` on a private TLS route. The endpoint requires both the matching bearer credential and a single Space key in `X-API-Key`. An unset secret denies all requests. Never reuse the Chain creation credential.
+
+A successful call returns 204, including retries. Revocation soft-deletes the underlying tenant and blocks subsequent header, path and Chain node access, including for legacy Spaces. Revocation atomically detaches the tenant from every Chain. Remaining nodes keep their order, and a stale node update cannot reattach a revoked tenant. Only use it after authorizing deletion of the entire Space. Stored memories and the credential mapping remain available for retention and settlement of previously accepted operations. There is no data purge or automatic undo.
 
 #### Runtime Usage Quota And Metering
 
