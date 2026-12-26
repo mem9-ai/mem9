@@ -144,7 +144,7 @@ Space Chains let you compose ordered multi-space recall and routing pipelines. E
 | `GET` | `/v1alpha2/space-chains/by-key` | Look up a Space Chain by its management key. Requires the management key in `X-API-Key`; a memory key gets `401` |
 | `GET` | `/v1alpha2/space-chains/{chainID}` | Get Space Chain details. Requires the management key |
 | `PATCH` | `/v1alpha2/space-chains/{chainID}` | Update Space Chain name/description. Requires the management key |
-| `DELETE` | `/v1alpha2/space-chains/{chainID}` | Soft-delete a Space Chain. Requires the management key |
+| `DELETE` | `/v1alpha2/space-chains/{chainID}` | Soft-delete a Space Chain. Retrying with an enabled management key for that same deleted Chain returns 204. Other operations still require a live Chain |
 | `GET` | `/v1alpha2/space-chains/{chainID}/nodes` | List all nodes in the chain (ordered by position). Requires the management key |
 | `PUT` | `/v1alpha2/space-chains/{chainID}/nodes` | Replace all nodes in the chain (full replacement). Requires the management key |
 | `PUT` | `/v1alpha2/space-chains/{chainID}/nodes/{nodeID}/routing-policy` | Update routing policy for a specific chain node. Requires the management key |

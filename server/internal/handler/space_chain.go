@@ -137,7 +137,8 @@ func (s *Server) updateSpaceChain(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteSpaceChain(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authorizeSpaceChainManagement(w, r); !ok {
+	chain, ok := s.authorizeSpaceChainAction(w, r, true)
+	if !ok {
 		return
 	}
 	var req deleteSpaceChainRequest
@@ -147,6 +148,10 @@ func (s *Server) deleteSpaceChain(w http.ResponseWriter, r *http.Request) {
 			s.handleError(r.Context(), w, err)
 			return
 		}
+	}
+	if chain.DeletedAt != nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
 	}
 	if err := s.chains.Delete(r.Context(), chi.URLParam(r, "chainID"), req.DeletedByUserID); err != nil {
 		s.handleError(r.Context(), w, err)
@@ -244,6 +249,10 @@ func (s *Server) disableSpaceChainBinding(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) authorizeSpaceChainManagement(w http.ResponseWriter, r *http.Request) (*domain.SpaceChain, bool) {
+	return s.authorizeSpaceChainAction(w, r, false)
+}
+
+func (s *Server) authorizeSpaceChainAction(w http.ResponseWriter, r *http.Request, deleting bool) (*domain.SpaceChain, bool) {
 	if s.chains == nil {
 		respondError(w, http.StatusServiceUnavailable, "space chain service unavailable")
 		return nil, false
@@ -253,7 +262,11 @@ func (s *Server) authorizeSpaceChainManagement(w http.ResponseWriter, r *http.Re
 		respondError(w, http.StatusUnauthorized, "missing or malformed X-API-Key")
 		return nil, false
 	}
-	chain, err := s.chains.AuthorizeManagement(r.Context(), chi.URLParam(r, "chainID"), apiKey)
+	authorize := s.chains.AuthorizeManagement
+	if deleting {
+		authorize = s.chains.AuthorizeDeletion
+	}
+	chain, err := authorize(r.Context(), chi.URLParam(r, "chainID"), apiKey)
 	if err != nil {
 		switch {
 		case errors.Is(err, domain.ErrNotFound):

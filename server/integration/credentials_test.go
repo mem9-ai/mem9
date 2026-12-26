@@ -412,6 +412,19 @@ func TestCredentialMappings(t *testing.T) {
 	revoke(old, http.StatusNoContent)
 	request(t, api, http.MethodGet, "/", old, http.StatusBadRequest)
 	request(t, pathAPI, http.MethodGet, "/"+old, "", http.StatusForbidden)
+	// A lost response must not strand a billable Chain in Console. Only
+	// DELETE can confirm a tombstone, using the exact management credential.
+	path := "/v1alpha2/space-chains/" + chain
+	memoryKey := "chain_" + uuid.NewString()
+	exec(t, ctx, db, "INSERT INTO space_chain_bindings(id,chain_id,chain_api_key,role) VALUES(?,?,?,'memory')", uuid.NewString(), chain, memoryKey)
+	request(t, router, http.MethodDelete, path, chainKey, http.StatusNoContent)
+	request(t, router, http.MethodDelete, path, chainKey, http.StatusNoContent)
+	request(t, router, http.MethodGet, path, chainKey, http.StatusNotFound)
+	request(t, router, http.MethodDelete, path, memoryKey, http.StatusNotFound)
+	request(t, router, http.MethodDelete, path, "chain_"+uuid.NewString(), http.StatusNotFound)
+	request(t, router, http.MethodDelete, "/v1alpha2/space-chains/"+uuid.NewString(), chainKey, http.StatusNotFound)
+	exec(t, ctx, db, "UPDATE space_chain_bindings SET disabled=1 WHERE chain_id=?", chain)
+	request(t, router, http.MethodDelete, path, chainKey, http.StatusNotFound)
 	t.Log("verified unchanged keys, transactional mappings, legacy fallback, read-only auth, raw Console subjects, Chain compatibility and transaction rollback")
 }
 
