@@ -364,7 +364,7 @@ To pause independent provisioning, return to `references` on the upgraded binary
 
 Configure a dedicated high-entropy `MNEMO_SPACE_REVOKE_SECRET` on every replica before enabling revocation in a trusted control plane. Keep `POST /internal/v1/spaces/revoke` on a private TLS route. The endpoint requires both the matching bearer credential and a single Space key in `X-API-Key`. An unset secret denies all requests. Never reuse the Chain creation credential.
 
-A successful call returns 204, including retries. Revocation soft-deletes the underlying tenant and blocks subsequent header, path and Chain node access, including for legacy Spaces. Only use it after authorizing deletion of the entire Space. Stored memories and the credential mapping remain available for retention and settlement of previously accepted operations. There is no data purge or automatic undo.
+A successful call returns 204, including retries. Revocation soft-deletes the underlying tenant and blocks subsequent header, path and Chain node access, including for legacy Spaces. Revocation atomically detaches the tenant from every Chain. Remaining nodes keep their order, and a stale node update cannot reattach a revoked tenant. Only use it after authorizing deletion of the entire Space. Stored memories and the credential mapping remain available for retention and settlement of previously accepted operations. There is no data purge or automatic undo.
 
 #### Runtime Usage Quota And Metering
 

@@ -340,7 +340,13 @@ func TestCredentialMappings(t *testing.T) {
 	assertAuth(key, tenantID)
 	revoke(key, http.StatusNoContent)
 	revoke(key, http.StatusNoContent)
-	request(t, api, http.MethodGet, "/", chainKey, http.StatusServiceUnavailable)
+	replace(key, http.StatusNotFound)
+	nodes, err = chains.ListNodes(ctx, chain)
+	must(t, err)
+	if len(nodes) != 1 || nodes[0].TenantID != old {
+		t.Fatal("revoked Space was reattached or a healthy node was lost")
+	}
+	request(t, api, http.MethodGet, "/", chainKey, http.StatusOK)
 	request(t, api, http.MethodGet, "/", key, http.StatusBadRequest)
 	request(t, pathAPI, http.MethodGet, "/"+key, "", http.StatusForbidden)
 	request(t, router, http.MethodGet, "/v1alpha2/status", key, http.StatusNotFound)
@@ -376,6 +382,31 @@ func TestCredentialMappings(t *testing.T) {
 	assertAuth(fresh, fresh)
 	unmapped := uuid.NewString()
 	must(t, repo.Create(ctx, &domain.Tenant{ID: unmapped, Name: unmapped, DBHost: "unused", DBPort: 4000, DBUser: "unused", DBPassword: "unused", DBName: "unused", Provider: tenant.StarterProvisionerType, Status: domain.TenantActive}))
+	// Two deletes can both plan replacements from [old, unmapped, fresh].
+	// Even if the last replacement put a node back, revocation must remove
+	// both deleted tenants and preserve the third as the new first node.
+	var planned []domain.SpaceChainNode
+	for i, id := range []string{old, unmapped, fresh} {
+		planned = append(planned, domain.SpaceChainNode{ID: uuid.NewString(), ChainID: chain, TenantID: id, Position: i})
+	}
+	must(t, chains.ReplaceNodes(ctx, chain, planned))
+	db.SetMaxOpenConns(3)
+	results := make(chan error, 2)
+	for _, raw := range []string{old, unmapped} {
+		go func() { results <- store.Revoke(ctx, raw) }()
+	}
+	for range 2 {
+		must(t, <-results)
+	}
+	if err := chains.ReplaceNodes(ctx, chain, planned[1:]); !errors.Is(err, domain.ErrNotFound) {
+		t.Fatalf("stale replacement after concurrent deletes: %v", err)
+	}
+	nodes, err = chains.ListNodes(ctx, chain)
+	must(t, err)
+	if len(nodes) != 1 || nodes[0].TenantID != fresh || nodes[0].Position != 0 {
+		t.Fatal("concurrent deletes damaged the remaining Chain")
+	}
+	request(t, api, http.MethodGet, "/", chainKey, http.StatusOK)
 	revoke(unmapped, http.StatusNoContent)
 	request(t, pathAPI, http.MethodGet, "/"+unmapped, "", http.StatusForbidden)
 	revoke(old, http.StatusNoContent)

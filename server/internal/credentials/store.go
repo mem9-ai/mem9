@@ -128,21 +128,28 @@ func (s *Store) Revoke(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	result, err := s.db.ExecContext(ctx, s.query(`UPDATE tenants
-SET status = 'deleted', deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
-WHERE id = ? AND deleted_at IS NULL`), mapping.TenantID)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return errors.New("space revocation failed")
+		return errors.New("begin space revocation failed")
 	}
-	if n, err := result.RowsAffected(); err == nil && n == 1 {
-		return nil
-	}
+	defer tx.Rollback()
+
+	// Serialize with node replacement, including a retry after a lost response.
 	var deleted bool
-	err = s.db.QueryRowContext(ctx, s.query("SELECT deleted_at IS NOT NULL FROM tenants WHERE id = ?"), mapping.TenantID).Scan(&deleted)
-	if err != nil || !deleted {
-		return errors.New("could not confirm space revocation")
+	if err := tx.QueryRowContext(ctx, s.query("SELECT deleted_at IS NOT NULL FROM tenants WHERE id = ? FOR UPDATE"), mapping.TenantID).Scan(&deleted); err != nil {
+		return errors.New("could not confirm space identity")
 	}
-	return nil
+	if !deleted {
+		if _, err := tx.ExecContext(ctx, s.query(`UPDATE tenants
+SET status = 'deleted', deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+WHERE id = ?`), mapping.TenantID); err != nil {
+			return errors.New("space revocation failed")
+		}
+	}
+	if _, err := tx.ExecContext(ctx, s.query("DELETE FROM space_chain_nodes WHERE tenant_id = ?"), mapping.TenantID); err != nil {
+		return errors.New("detach revoked space failed")
+	}
+	return tx.Commit()
 }
 
 // CreateTenant registers the tenant and its client key in one transaction.

@@ -11,6 +11,7 @@ import (
 	"github.com/go-sql-driver/mysql"
 
 	"github.com/qiffang/mnemos/server/internal/domain"
+	"github.com/qiffang/mnemos/server/internal/repository/chainlock"
 )
 
 type SpaceChainRepoImpl struct {
@@ -300,6 +301,10 @@ func (r *SpaceChainRepoImpl) ReplaceNodes(ctx context.Context, chainID string, n
 		return fmt.Errorf("begin replace space chain nodes: %w", err)
 	}
 	defer tx.Rollback()
+	if err := chainlock.Tenants(ctx, tx, nodes, `SELECT 1 FROM tenants
+ WHERE id = ? AND deleted_at IS NULL AND status = 'active' FOR UPDATE`); err != nil {
+		return err
+	}
 
 	res, err := tx.ExecContext(ctx, `DELETE FROM space_chain_nodes WHERE chain_id = ?`, chainID)
 	if err != nil {
@@ -341,13 +346,16 @@ func (r *SpaceChainRepoImpl) UpdateNodeRoutingPolicy(ctx context.Context, chainI
 	if n == 0 {
 		return nil, domain.ErrNotFound
 	}
-	row := r.db.QueryRowContext(ctx,
-		`SELECT id, chain_id, tenant_id, external_space_id, display_name, position, routing_policy_enabled, routing_policy_prompt, routing_policy_webhook_only, created_at, updated_at
-		 FROM space_chain_nodes
-		 WHERE chain_id = ? AND id = ?`,
-		chainID, nodeID,
-	)
-	return scanSpaceChainNode(row)
+	nodes, err := r.ListNodes(ctx, chainID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range nodes {
+		if nodes[i].ID == nodeID {
+			return &nodes[i], nil
+		}
+	}
+	return nil, domain.ErrNotFound
 }
 
 func (r *SpaceChainRepoImpl) RemoveNodeByExternalSpaceID(ctx context.Context, externalSpaceID string) error {
@@ -449,6 +457,9 @@ func scanSpaceChainNodes(rows *sql.Rows) ([]domain.SpaceChainNode, error) {
 		if err != nil {
 			return nil, fmt.Errorf("scan space chain node: %w", err)
 		}
+		// Revocation can leave gaps in the stored sort order. The first
+		// remaining node must always have routing position zero.
+		node.Position = len(out)
 		out = append(out, *node)
 	}
 	if err := rows.Err(); err != nil {
