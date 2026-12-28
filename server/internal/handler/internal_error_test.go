@@ -182,6 +182,8 @@ func TestHandleError_MapsCanceledRequestTo499(t *testing.T) {
 		srv.handleError(ctx, w, err)
 	}))
 	request := httptest.NewRequest(http.MethodGet, "/memories", nil)
+	request.RemoteAddr = "10.0.1.20:41000"
+	request.Header.Set("X-Forwarded-For", "203.0.113.9")
 	requestCtx, cancel := context.WithCancel(reqid.NewContext(request.Context(), "request-canceled"))
 	cancel()
 	request = request.WithContext(requestCtx)
@@ -211,6 +213,7 @@ func TestHandleError_MapsCanceledRequestTo499(t *testing.T) {
 	assertHandlerLogField(t, requestEntry, "level", "INFO")
 	assertHandlerLogField(t, requestEntry, "request_id", "request-canceled")
 	assertHandlerLogField(t, requestEntry, "status", float64(statusClientClosedRequest))
+	assertHandlerLogField(t, requestEntry, "client_ip", "203.0.113.9")
 }
 
 func TestHandleError_PreservesInternalErrorWhenOnlyRequestContextIsCanceled(t *testing.T) {

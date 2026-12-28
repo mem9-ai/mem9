@@ -530,15 +530,14 @@ func requestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 			if status >= 500 {
 				level = slog.LevelError
 			}
-			logger.Log(
-				r.Context(),
-				level,
-				"handle request done",
-				"method", r.Method,
-				"path", path,
-				"status", status,
-				"duration_ms", time.Since(start).Milliseconds(),
-			)
+			attrs := []slog.Attr{
+				slog.String("method", r.Method),
+				slog.String("path", path),
+				slog.Int("status", status),
+				slog.Int64("duration_ms", time.Since(start).Milliseconds()),
+			}
+			attrs = append(attrs, middleware.ClientIPLogAttrs(r)...)
+			logger.LogAttrs(r.Context(), level, "handle request done", attrs...)
 		})
 	}
 }
