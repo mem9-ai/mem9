@@ -3274,6 +3274,7 @@
         "properties": {
           "role": {
             "type": "string",
+            "description": "Speaker of the message, normally user or assistant. Tool and system messages (any role starting with tool or function, plus system and developer, in any letter case) are stored in the session but are not used for fact extraction and get no tags.",
             "example": "user"
           },
           "content": {
@@ -3656,7 +3657,7 @@
         }
       },
       "Metadata": {
-        "description": "Raw JSON metadata. The server accepts any valid JSON value. Generic update metadata cannot create, replace, or remove the creation-only external_provenance field; metadata updates to a provenance-bearing memory must therefore be objects. New fact responses may contain the exact agent9/message-source@1 envelope, while historical values are returned as stored and consumers must treat unrecognized provenance shapes as opaque.",
+        "description": "Raw JSON metadata. The server accepts any valid JSON value. Generic update metadata cannot create, replace, or remove the creation-only external_provenance field; metadata updates to a provenance-bearing memory must therefore be objects. New fact responses may contain the exact agent9/message-source@1 envelope, while historical values are returned as stored and consumers must treat unrecognized provenance shapes as opaque. Memories that a Space Chain routed into a Space carry routed_from_space_chain, an object with chain_id and, when known, source_external_space_id. It is informational and a metadata update can change or remove it.",
         "nullable": true,
         "oneOf": [
           {

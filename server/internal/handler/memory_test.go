@@ -1028,6 +1028,80 @@ func TestReconcileRoutedChainFactsUpdateUsesCurrentExternalProvenance(t *testing
 	}
 }
 
+func TestReconcileRoutedChainFactsRecordsOriginAndLogsChanges(t *testing.T) {
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{
+				"content": `{"memory":[{"id":"0","text":"Works at startup X","event":"DELETE"},{"id":"new","text":"Works at company Y","event":"ADD"}]}`,
+			}}},
+		})
+	}))
+	defer mockLLM.Close()
+	llmClient := llm.New(llm.Config{APIKey: "test-key", BaseURL: mockLLM.URL, Model: "test-model"})
+	targetRepo := &testMemoryRepo{vectorSearchResults: []domain.Memory{{
+		ID: "memory_old", Content: "Works at startup X", MemoryType: domain.TypeInsight, State: domain.StateActive,
+	}}}
+	srv := newTestServer(&testMemoryRepo{}, &testSessionRepo{})
+	var logBuf bytes.Buffer
+	srv.logger = slog.New(slog.NewJSONHandler(&logBuf, nil))
+	srv.svcCache.Store(tenantSvcKey("tenant-target-0x0"), resolvedSvc{
+		memory:  service.NewMemoryService(targetRepo, nil, nil, "", service.ModeSmart),
+		ingest:  service.NewIngestService(targetRepo, llmClient, nil, "auto-model", service.ModeSmart),
+		session: service.NewSessionService(&testSessionRepo{}, nil, ""),
+	})
+	auth := &domain.AuthInfo{Chain: &domain.ChainAuth{
+		ChainID: "chain-a",
+		Nodes: []domain.ChainAuthNode{
+			{SpaceChainNode: domain.SpaceChainNode{TenantID: "tenant-source", ExternalSpaceID: "space-source", Position: 0}},
+			{SpaceChainNode: domain.SpaceChainNode{
+				TenantID: "tenant-target", ExternalSpaceID: "space-target", Position: 1,
+				RoutingPolicyEnabled: true, RoutingPolicyPrompt: "employment facts",
+			}},
+		},
+	}}
+
+	srv.reconcileRoutedChainFacts(context.Background(), auth, service.IngestRequest{AgentID: "agent-a", SessionID: "session-a"},
+		[]service.ExtractedFact{{Text: "Works at company Y", RouteTargets: []string{"space-target"}}})
+
+	if len(targetRepo.createCalls) != 1 {
+		t.Fatalf("created %d memories, want 1", len(targetRepo.createCalls))
+	}
+	created := targetRepo.createCalls[0]
+	var metadata struct {
+		Origin service.SpaceChainOrigin `json:"routed_from_space_chain"`
+	}
+	if err := json.Unmarshal(created.Metadata, &metadata); err != nil {
+		t.Fatalf("metadata %s: %v", created.Metadata, err)
+	}
+	if want := (service.SpaceChainOrigin{ChainID: "chain-a", SourceExternalSpaceID: "space-source"}); metadata.Origin != want {
+		t.Fatalf("origin = %+v, want %+v", metadata.Origin, want)
+	}
+
+	var entry struct {
+		Msg           string                 `json:"msg"`
+		ChainID       string                 `json:"chain_id"`
+		SourceSpaceID string                 `json:"source_space_id"`
+		TargetSpaceID string                 `json:"target_space_id"`
+		SessionID     string                 `json:"session_id"`
+		Changes       []service.MemoryChange `json:"changes"`
+	}
+	if err := json.Unmarshal(logBuf.Bytes(), &entry); err != nil {
+		t.Fatalf("want exactly one log line, got %q: %v", logBuf.String(), err)
+	}
+	wantChanges := []service.MemoryChange{
+		{Type: service.MemoryChangeDelete, MemoryID: "memory_old"},
+		{Type: service.MemoryChangeAdd, MemoryID: created.ID},
+	}
+	if entry.Msg != "space chain routed facts written" || entry.ChainID != "chain-a" || entry.SourceSpaceID != "space-source" ||
+		entry.TargetSpaceID != "space-target" || entry.SessionID != "session-a" || !reflect.DeepEqual(entry.Changes, wantChanges) {
+		t.Fatalf("log entry = %+v, want changes %+v", entry, wantChanges)
+	}
+	if strings.Contains(logBuf.String(), "tenant-") {
+		t.Fatalf("log contains a tenant ID: %s", logBuf.String())
+	}
+}
+
 func TestReconcileRoutedChainFactsSkipsTargetWhenRuntimeUsageDenied(t *testing.T) {
 	targetRepo := &testMemoryRepo{}
 	runtimeUsage := &captureRuntimeUsageManager{

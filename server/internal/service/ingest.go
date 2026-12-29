@@ -183,7 +183,7 @@ func (s *IngestService) Ingest(ctx context.Context, agentName string, req Ingest
 	}
 
 	// Format conversation for LLM.
-	input := prepareExtractionInputWithPolicy(req.Messages, maxExtractionConversationRunes, s.includeAssistantFacts)
+	input := prepareExtractionInputWithPolicy(blankToolMessages(req.Messages), maxExtractionConversationRunes, s.includeAssistantFacts)
 	if input.formatted == "" {
 		return &IngestResult{Status: "complete"}, nil
 	}
@@ -365,6 +365,31 @@ func prepareExtractionInputFromConversationWithPolicy(conversation string, maxCo
 	return prepareExtractionInputWithPolicy(parseConversationMessages(conversation), maxConversationRunes, includeAssistantFacts)
 }
 
+// blankToolMessages empties tool and system messages, so extraction skips them
+// and the positions of the other messages stay the same. They can hold text from
+// anywhere and are never a fact source, so the LLM must not see them. Use it only
+// on messages whose roles the caller set: roles that parseConversationMessages
+// guesses from plain text can be ordinary words such as "System:" in a note.
+func blankToolMessages(messages []IngestMessage) []IngestMessage {
+	out := make([]IngestMessage, len(messages))
+	for i, msg := range messages {
+		if isToolOrSystemRole(msg.Role) {
+			msg.Content = ""
+		}
+		out[i] = msg
+	}
+	return out
+}
+
+// isToolOrSystemRole also matches spellings such as "toolResult" and
+// "function_call_output". Other unknown roles stay in the conversation, because
+// clients may name the user or assistant differently.
+func isToolOrSystemRole(role string) bool {
+	role = strings.ToLower(strings.TrimSpace(role))
+	return role == "system" || role == "developer" ||
+		strings.HasPrefix(role, "tool") || strings.HasPrefix(role, "function")
+}
+
 func factSourceRoleAllowed(role string, includeAssistantFacts bool) bool {
 	switch strings.ToLower(strings.TrimSpace(role)) {
 	case "user":
@@ -535,7 +560,7 @@ func (s *IngestService) ExtractPhase1WithRouting(ctx context.Context, messages [
 		return &Phase1Result{}, nil
 	}
 
-	input := prepareExtractionInputWithPolicy(messages, maxExtractionConversationRunes, s.includeAssistantFacts)
+	input := prepareExtractionInputWithPolicy(blankToolMessages(messages), maxExtractionConversationRunes, s.includeAssistantFacts)
 	if input.formatted == "" {
 		return &Phase1Result{}, nil
 	}
@@ -553,6 +578,16 @@ func (s *IngestService) ExtractPhase1WithRouting(ctx context.Context, messages [
 // ReconcilePhase2 runs reconciliation of extracted facts against existing memories.
 // Equivalent to the existing reconcile() pipeline, now exported for use by the handler.
 func (s *IngestService) ReconcilePhase2(ctx context.Context, agentName, agentID, appID, sessionID string, facts []ExtractedFact, externalProvenance *ExternalProvenance) (*IngestResult, error) {
+	return s.reconcilePhase2(ctx, agentName, agentID, appID, sessionID, facts, factProvenance{external: externalProvenance})
+}
+
+// ReconcileRoutedFacts is ReconcilePhase2 for facts that a Space Chain routed
+// into this Space. The memories it writes record the origin in their metadata.
+func (s *IngestService) ReconcileRoutedFacts(ctx context.Context, agentName, agentID, appID, sessionID string, facts []ExtractedFact, externalProvenance *ExternalProvenance, origin SpaceChainOrigin) (*IngestResult, error) {
+	return s.reconcilePhase2(ctx, agentName, agentID, appID, sessionID, facts, factProvenance{external: externalProvenance, spaceChain: &origin})
+}
+
+func (s *IngestService) reconcilePhase2(ctx context.Context, agentName, agentID, appID, sessionID string, facts []ExtractedFact, provenance factProvenance) (*IngestResult, error) {
 	facts = filterLongTermFacts(facts)
 	if len(facts) == 0 {
 		return &IngestResult{Status: "complete"}, nil
@@ -562,7 +597,7 @@ func (s *IngestService) ReconcilePhase2(ctx context.Context, agentName, agentID,
 		slog.Warn("ReconcilePhase2: truncating facts", "count", len(facts), "max", maxFacts)
 		facts = facts[:maxFacts]
 	}
-	changes, warnings, err := s.reconcile(ctx, agentName, agentID, appID, sessionID, facts, externalProvenance)
+	changes, warnings, err := s.reconcile(ctx, agentName, agentID, appID, sessionID, facts, provenance)
 	if err != nil {
 		slog.Error("ReconcilePhase2: reconciliation failed", "err", err)
 		return &IngestResult{Status: "failed", Warnings: warnings}, nil
@@ -635,7 +670,7 @@ func (s *IngestService) ReconcileContent(ctx context.Context, agentName, agentID
 		}, nil
 	}
 
-	changes, warnings, err := s.reconcile(ctx, agentName, agentID, appID, sessionID, allFacts, nil)
+	changes, warnings, err := s.reconcile(ctx, agentName, agentID, appID, sessionID, allFacts, factProvenance{})
 	totalWarnings += warnings
 	if err != nil {
 		slog.Error("reconcile content: batched reconciliation failed", "err", err)
@@ -751,7 +786,7 @@ func (s *IngestService) extractPreparedAndReconcile(ctx context.Context, agentNa
 	}
 
 	// Phase 2: Reconcile each fact against existing memories.
-	return s.reconcile(ctx, agentName, agentID, appID, sessionID, facts, externalProvenance)
+	return s.reconcile(ctx, agentName, agentID, appID, sessionID, facts, factProvenance{external: externalProvenance})
 }
 
 // normalizeParsedFacts converts []ExtractedFact from a successful parse into a
@@ -1246,7 +1281,7 @@ eligible source content is non-durable, while still returning message_tags for e
 // all facts and all retrieved memories to the LLM in a single call for batch
 // decision-making. This gives the LLM a complete view of both the new facts and
 // the existing knowledge base, enabling better ADD/UPDATE/DELETE/NOOP decisions.
-func (s *IngestService) reconcile(ctx context.Context, agentName, agentID, appID, sessionID string, facts []ExtractedFact, externalProvenance *ExternalProvenance) ([]MemoryChange, int, error) {
+func (s *IngestService) reconcile(ctx context.Context, agentName, agentID, appID, sessionID string, facts []ExtractedFact, provenance factProvenance) ([]MemoryChange, int, error) {
 	start := time.Now()
 	var (
 		applyActionsDuration   time.Duration
@@ -1301,7 +1336,7 @@ func (s *IngestService) reconcile(ctx context.Context, agentName, agentID, appID
 
 	if len(existingMemories) == 0 {
 		applyActionsStart := time.Now()
-		changes, warningCount, err := s.addAllFacts(ctx, agentName, agentID, appID, sessionID, facts, externalProvenance)
+		changes, warningCount, err := s.addAllFacts(ctx, agentName, agentID, appID, sessionID, facts, provenance)
 		applyActionsDuration = time.Since(applyActionsStart)
 		warnings = warningCount
 		if err != nil {
@@ -1491,7 +1526,7 @@ Analyze the new facts and determine whether each should be added, updated, or de
 				sessionID,
 				normalizedText,
 				event.Tags,
-				SetExternalProvenanceMetadata(SetSourceProvenanceMetadata(MergeTemporalMetadata(nil, temporal), sourceSeqs, sourceTurns), externalProvenance),
+				provenance.apply(SetSourceProvenanceMetadata(MergeTemporalMetadata(nil, temporal), sourceSeqs, sourceTurns)),
 			)
 			if addErr != nil {
 				slog.Warn("failed to add insight", "err", addErr)
@@ -1522,7 +1557,7 @@ Analyze the new facts and determine whether each should be added, updated, or de
 			}
 			sourceSeqs := sourceSeqsForReconcileText(event.Text, facts)
 			sourceTurns := sourceTurnsForReconcileText(event.Text, facts)
-			metadata := SetExternalProvenanceMetadata(SetSourceProvenanceMetadata(MergeTemporalMetadata(existingMemories[intID].Metadata, temporal), sourceSeqs, sourceTurns), externalProvenance)
+			metadata := provenance.apply(SetSourceProvenanceMetadata(MergeTemporalMetadata(existingMemories[intID].Metadata, temporal), sourceSeqs, sourceTurns))
 			if existingMemories[intID].MemoryType == domain.TypePinned {
 				slog.Warn("skipping UPDATE for pinned memory — treating as ADD", "id", realID)
 				newID, addErr := s.addInsight(ctx, agentName, agentID, appID, sessionID, normalizedText, effectiveTags, metadata)
@@ -1787,11 +1822,11 @@ func (s *IngestService) searchExistingMemoriesForFact(
 
 // addAllFacts adds all facts as new insights when no existing memories are
 // found (i.e., all facts are guaranteed new). Called only when gatherExistingMemories returns empty.
-func (s *IngestService) addAllFacts(ctx context.Context, agentName, agentID, appID, sessionID string, facts []ExtractedFact, externalProvenance *ExternalProvenance) ([]MemoryChange, int, error) {
+func (s *IngestService) addAllFacts(ctx context.Context, agentName, agentID, appID, sessionID string, facts []ExtractedFact, provenance factProvenance) ([]MemoryChange, int, error) {
 	var changes []MemoryChange
 	var warnings int
 	for _, fact := range facts {
-		id, err := s.addInsight(ctx, agentName, agentID, appID, sessionID, fact.Text, fact.Tags, SetExternalProvenanceMetadata(metadataForExtractedFact(fact), externalProvenance))
+		id, err := s.addInsight(ctx, agentName, agentID, appID, sessionID, fact.Text, fact.Tags, provenance.apply(metadataForExtractedFact(fact)))
 		if err != nil {
 			slog.Warn("failed to add fact", "err", err, "fact_len", len(fact.Text))
 			warnings++
