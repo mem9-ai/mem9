@@ -145,6 +145,7 @@ func cacheTenantConn(pool *TenantPool, tenantID string, db *sql.DB) {
 	pool.mu.Lock()
 	pool.conns[tenantID] = &tenantConn{
 		db:       db,
+		dsn:      tenantID,
 		lastUsed: time.Now(),
 		tenantID: tenantID,
 	}
@@ -376,6 +377,88 @@ func TestPool_BrokenHandleIsNotTriedAgain(t *testing.T) {
 	}
 }
 
+func TestPool_HandleThatBreaksWhileItIsEvictedIsNotTriedAgain(t *testing.T) {
+	pool := NewPool(PoolConfig{})
+	defer pool.Close()
+	connector := &testConnector{pingStarted: make(chan struct{}, 1), pingRelease: make(chan struct{}), pingErr: errors.New("gone")}
+	fresh := sql.OpenDB(&testConnector{})
+	withSQLOpen(t, func(string, string) (*sql.DB, error) { return fresh, nil })
+	cacheTenantConn(pool, "tenant-1", sql.OpenDB(connector))
+
+	result, cancel := startGet(pool, "tenant-1", "tenant-1")
+	defer cancel()
+	<-connector.pingStarted
+	pool.evictIdle(time.Now().Add(pool.idleTimeout + time.Minute))
+	close(connector.pingRelease)
+	if got := <-result; got.err != nil || got.db != fresh {
+		t.Fatalf("Get() = %p, %v, want a new handle", got.db, got.err)
+	}
+	if calls := connector.connectCalls.Load(); calls != 1 {
+		t.Fatalf("the broken handle was tried %d times, want once", calls)
+	}
+}
+
+func TestPool_RetiredHandleToAnotherDSNIsNotRevived(t *testing.T) {
+	pool := NewPool(PoolConfig{})
+	defer pool.Close()
+	opened := map[string]*sql.DB{}
+	withSQLOpen(t, func(_, dsn string) (*sql.DB, error) {
+		opened[dsn] = sql.OpenDB(&testConnector{})
+		return opened[dsn], nil
+	})
+
+	for _, dsn := range []string{"old-host", "new-host"} {
+		got, err := pool.Get(context.Background(), "tenant-1", dsn)
+		if err != nil || got != opened[dsn] {
+			t.Fatalf("Get(%s) = %p, %v, want a handle to that host", dsn, got, err)
+		}
+		pool.evictIdle(time.Now().Add(pool.idleTimeout + time.Minute))
+	}
+}
+
+func TestPool_StalledCachedHandleIsReplacedWithinTheConnectTimeout(t *testing.T) {
+	pool := NewPool(PoolConfig{ConnectTimeout: 50 * time.Millisecond})
+	defer pool.Close()
+	fresh := sql.OpenDB(&testConnector{})
+	withSQLOpen(t, func(string, string) (*sql.DB, error) { return fresh, nil })
+	cacheTenantConn(pool, "tenant-1", sql.OpenDB(&testConnector{pingRelease: make(chan struct{})}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if got, err := pool.Get(ctx, "tenant-1", "tenant-1"); err != nil || got != fresh {
+		t.Fatalf("Get() = %p, %v, want a new handle", got, err)
+	}
+}
+
+func TestPool_BusyHandleIsNotMistakenForABrokenOne(t *testing.T) {
+	for _, state := range []string{"active", "retired"} {
+		t.Run(state, func(t *testing.T) {
+			pool := NewPool(PoolConfig{MaxOpen: 1, ConnectTimeout: 5 * time.Second})
+			defer pool.Close()
+			withSQLOpen(t, func(string, string) (*sql.DB, error) { return nil, errors.New("must not open another handle") })
+			db := sql.OpenDB(&testConnector{})
+			db.SetMaxOpenConns(1)
+			cacheTenantConn(pool, "tenant-1", db)
+			busy, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatalf("take the only connection: %v", err)
+			}
+			defer busy.Close()
+			if state == "retired" {
+				pool.evictIdle(time.Now().Add(pool.idleTimeout + time.Minute))
+			}
+
+			started := time.Now()
+			if got, err := pool.Get(context.Background(), "tenant-1", "tenant-1"); err != nil || got != db {
+				t.Fatalf("Get() = %p, %v, want the busy handle", got, err)
+			}
+			if waited := time.Since(started); waited > time.Second {
+				t.Fatalf("Get() waited %v behind the running query", waited)
+			}
+		})
+	}
+}
+
 func TestPool_StalledRetiredHandleFailsFastAndEvictsNobody(t *testing.T) {
 	pool := NewPool(PoolConfig{TotalLimit: 1, ConnectTimeout: 50 * time.Millisecond})
 	defer pool.Close()
@@ -441,7 +524,12 @@ func TestPool_RetiredHandlesAreBoundedAndReported(t *testing.T) {
 func TestPool_ConcurrentTurnover(t *testing.T) {
 	pool := NewPool(PoolConfig{TotalLimit: 4})
 	defer pool.Close()
-	withSQLOpen(t, func(string, string) (*sql.DB, error) { return sql.OpenDB(&testConnector{}), nil })
+	var owners sync.Map
+	withSQLOpen(t, func(_, dsn string) (*sql.DB, error) {
+		db := sql.OpenDB(&testConnector{})
+		owners.Store(db, dsn)
+		return db, nil
+	})
 
 	var wg sync.WaitGroup
 	for worker := range 16 {
@@ -456,6 +544,10 @@ func TestPool_ConcurrentTurnover(t *testing.T) {
 				}
 				if err != nil {
 					t.Errorf("Get() error = %v", err)
+					return
+				}
+				if owner, _ := owners.Load(db); owner != tenantID {
+					t.Errorf("%s got the database of %v", tenantID, owner)
 					return
 				}
 				if i%10 == 0 {

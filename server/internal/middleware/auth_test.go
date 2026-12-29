@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -376,6 +377,50 @@ func TestResolveApiKey_PreservesAPIKeySubject(t *testing.T) {
 
 	if rr.Code != http.StatusNoContent {
 		t.Fatalf("status = %d, want %d", rr.Code, http.StatusNoContent)
+	}
+}
+
+func TestResolveSpaceChainAuthNodesTakesTurnsOnLongChains(t *testing.T) {
+	db := sql.OpenDB(pingOKConnector{})
+	defer db.Close()
+	const count = maxParallelChainNodes + 8
+	release := make(chan struct{})
+	pool := &blockingChainPool{db: db, started: make(chan string, count), release: release}
+	tenants := map[string]*domain.Tenant{}
+	nodes := make([]domain.SpaceChainNode, count)
+	for i := range nodes {
+		id := fmt.Sprint("tenant-", i)
+		tenants[id] = &domain.Tenant{ID: id, Status: domain.TenantActive}
+		nodes[i] = domain.SpaceChainNode{TenantID: id, Position: i}
+	}
+
+	type result struct {
+		nodes []domain.ChainAuthNode
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		got, _, err := resolveSpaceChainAuthNodes(context.Background(), "chain-1", nodes, stubTenantRepo{tenants: tenants}, pool, encrypt.NewPlainEncryptor(), nil)
+		done <- result{got, err}
+	}()
+	for range maxParallelChainNodes {
+		waitForStartedTenant(t, pool.started)
+	}
+	select {
+	case id := <-pool.started:
+		t.Fatalf("%s started while %d nodes were still opening", id, maxParallelChainNodes)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	got := <-done
+	if got.err != nil || len(got.nodes) != count {
+		t.Fatalf("resolved %d nodes, error %v, want %d", len(got.nodes), got.err, count)
+	}
+	for i, node := range got.nodes {
+		if node.TenantID != nodes[i].TenantID {
+			t.Fatalf("node %d belongs to %s", i, node.TenantID)
+		}
 	}
 }
 

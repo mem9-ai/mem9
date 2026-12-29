@@ -55,6 +55,7 @@ type TenantPool struct {
 // guards every field except idleMu and db.
 type tenantConn struct {
 	db       *sql.DB
+	dsn      string
 	lastUsed time.Time
 	tenantID string
 
@@ -137,7 +138,7 @@ func (p *TenantPool) Get(ctx context.Context, tenantID string, dsn string) (*sql
 
 	if ok {
 		pingStart := time.Now()
-		if err := conn.db.PingContext(ctx); err == nil {
+		if err := p.check(ctx, conn.db); err == nil {
 			p.mu.Lock()
 			if cached, stillOk := p.conns[tenantID]; stillOk {
 				cached.lastUsed = time.Now()
@@ -188,6 +189,18 @@ func (p *TenantPool) Get(ctx context.Context, tenantID string, dsn string) (*sql
 	}
 }
 
+// check verifies that db still reaches its database, within the connect timeout.
+// A handle with every connection in a query passes without a ping, which would
+// only wait behind those queries.
+func (p *TenantPool) check(ctx context.Context, db *sql.DB) error {
+	if db.Stats().InUse >= p.maxOpen {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, p.connectTimeout)
+	defer cancel()
+	return db.PingContext(ctx)
+}
+
 func (p *TenantPool) openTenantDB(tenantID string, dsn string) (*sql.DB, error) {
 	p.mu.Lock()
 	if conn, ok := p.conns[tenantID]; ok {
@@ -199,7 +212,7 @@ func (p *TenantPool) openTenantDB(tenantID string, dsn string) (*sql.DB, error) 
 	// cannot be reached never pushes out one that works.
 	// A retired handle that comes back swaps places with one that leaves, so it is
 	// welcome even at the bound of retired handles.
-	retired := p.newestRetiredLocked(tenantID)
+	retired := p.newestRetiredLocked(tenantID, dsn)
 	if p.opening >= p.totalLimit || (retired == nil && !p.canRetireLocked()) {
 		p.mu.Unlock()
 		metrics.TenantPoolRejectionsTotal.Inc()
@@ -274,7 +287,7 @@ func (p *TenantPool) openTenantDB(tenantID string, dsn string) (*sql.DB, error) 
 		_ = db.Close()
 		return existing.db, nil
 	}
-	conn := &tenantConn{db: db, tenantID: tenantID}
+	conn := &tenantConn{db: db, dsn: dsn, tenantID: tenantID}
 	evicted := p.activateLocked(conn, now)
 	p.mu.Unlock()
 
@@ -282,12 +295,13 @@ func (p *TenantPool) openTenantDB(tenantID string, dsn string) (*sql.DB, error) 
 	return db, nil
 }
 
-// newestRetiredLocked returns the tenant's retired handle to try again, if any.
-// The caller holds p.mu.
-func (p *TenantPool) newestRetiredLocked(tenantID string) *tenantConn {
+// newestRetiredLocked returns the tenant's retired handle to try again, if any. A
+// handle to another DSN does not count: the tenant database may have moved. The
+// caller holds p.mu.
+func (p *TenantPool) newestRetiredLocked(tenantID, dsn string) *tenantConn {
 	var newest *tenantConn
 	for _, conn := range p.retired {
-		if conn.tenantID == tenantID && !conn.broken && (newest == nil || conn.closeAt.After(newest.closeAt)) {
+		if conn.tenantID == tenantID && conn.dsn == dsn && !conn.broken && (newest == nil || conn.closeAt.After(newest.closeAt)) {
 			newest = conn
 		}
 	}
@@ -299,11 +313,9 @@ func (p *TenantPool) newestRetiredLocked(tenantID string) *tenantConn {
 // so a tenant database that cannot be reached pushes nobody out. The caller has
 // counted the attempt in p.opening; success takes it off again.
 func (p *TenantPool) revive(conn *tenantConn) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), p.connectTimeout)
-	defer cancel()
 	// Keep the connection of a successful check for the query that follows.
 	conn.db.SetMaxIdleConns(p.maxIdle)
-	err := conn.db.PingContext(ctx)
+	err := p.check(context.Background(), conn.db)
 
 	p.mu.Lock()
 	if err != nil || p.retired[conn.db] == nil {
