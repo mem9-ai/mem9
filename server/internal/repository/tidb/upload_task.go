@@ -103,7 +103,7 @@ func (r *UploadTaskRepoImpl) FetchPending(ctx context.Context, limit int) ([]dom
 	defer tx.Rollback()
 
 	rows, err := tx.QueryContext(ctx,
-		`SELECT `+uploadTaskColumns+` FROM upload_tasks WHERE status = 'pending' ORDER BY updated_at, created_at LIMIT ? FOR UPDATE SKIP LOCKED`,
+		`SELECT `+uploadTaskColumns+` FROM upload_tasks WHERE status = 'pending' ORDER BY created_at LIMIT ? FOR UPDATE SKIP LOCKED`,
 		limit,
 	)
 	if err != nil {

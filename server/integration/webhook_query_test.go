@@ -275,7 +275,7 @@ func disposableDatabase(t *testing.T, ctx context.Context, dsn string) *sql.DB {
 	schema, err := os.ReadFile("../schema.sql")
 	must(t, err)
 	for _, statement := range statements(string(schema)) {
-		for _, table := range []string{"tenants", "space_keys", "space_chains", "space_chain_bindings", "space_chain_nodes", "webhook_endpoints", "webhook_events", "webhook_deliveries", "upload_tasks"} {
+		for _, table := range []string{"tenants", "space_keys", "space_chains", "space_chain_bindings", "space_chain_nodes", "webhook_endpoints", "webhook_events", "webhook_deliveries"} {
 			if strings.HasPrefix(strings.TrimSpace(statement), "CREATE TABLE IF NOT EXISTS "+table+" (") {
 				exec(t, ctx, db, statement)
 			}
