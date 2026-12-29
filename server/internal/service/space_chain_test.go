@@ -515,6 +515,10 @@ func (r *fakeSpaceChainRepo) RemoveNodeByExternalSpaceID(_ context.Context, _ st
 	return nil
 }
 
+func (r *fakeSpaceChainRepo) ListActiveBindingsByKeys(context.Context, []string) ([]domain.SpaceChainBinding, error) {
+	return nil, nil
+}
+
 func (r *fakeSpaceChainRepo) KeyStatus(_ context.Context, _ string) (domain.KeyStatus, error) {
 	return domain.KeyStatusActive, nil
 }

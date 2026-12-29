@@ -228,6 +228,10 @@ func (r *chainReadRepo) UpdateNodeRoutingPolicy(_ context.Context, _, nodeID str
 
 func (r *chainReadRepo) RemoveNodeByExternalSpaceID(context.Context, string) error { return nil }
 
+func (r *chainReadRepo) ListActiveBindingsByKeys(context.Context, []string) ([]domain.SpaceChainBinding, error) {
+	return nil, nil
+}
+
 func (r *chainReadRepo) KeyStatus(context.Context, string) (domain.KeyStatus, error) {
 	return domain.KeyStatusActive, nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/qiffang/mnemos/server/internal/domain"
@@ -204,6 +205,30 @@ func (r *SpaceChainRepoImpl) ListBindings(ctx context.Context, chainID string) (
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list space chain bindings: %w", err)
+	}
+	defer rows.Close()
+	return scanSpaceChainBindings(rows)
+}
+
+func (r *SpaceChainRepoImpl) ListActiveBindingsByKeys(ctx context.Context, keys []string) ([]domain.SpaceChainBinding, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	marks := make([]string, len(keys))
+	args := make([]any, len(keys))
+	for i, key := range keys {
+		marks[i] = fmt.Sprintf("$%d", i+1)
+		args[i] = key
+	}
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT b.id, b.chain_id, b.role, b.chain_api_key, b.created_by_user_id, b.disabled, b.disabled_at, b.disabled_by_user_id, b.created_at
+		 FROM space_chain_bindings AS b
+		 INNER JOIN space_chains AS sc ON sc.id = b.chain_id
+		 WHERE b.chain_api_key IN (`+strings.Join(marks, ", ")+`) AND b.disabled = FALSE AND sc.deleted_at IS NULL`,
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list space chain bindings by key: %w", err)
 	}
 	defer rows.Close()
 	return scanSpaceChainBindings(rows)

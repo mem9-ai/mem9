@@ -203,6 +203,27 @@ func (s *SpaceChainService) GetByManagementKey(ctx context.Context, key string) 
 	return chain, nil
 }
 
+// ResolveManagementKeys maps each usable management key to its chain ID. Memory
+// keys, disabled keys and keys of deleted chains are left out.
+func (s *SpaceChainService) ResolveManagementKeys(ctx context.Context, keys []string) (map[string]string, error) {
+	bindings, err := s.chains.ListActiveBindingsByKeys(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	byKey := make(map[string]domain.SpaceChainBinding, len(bindings))
+	for _, binding := range bindings {
+		byKey[binding.ChainAPIKey] = binding
+	}
+	chainIDs := make(map[string]string, len(keys))
+	for _, key := range keys {
+		binding, ok := byKey[key]
+		if ok && requireManagementKey(&domain.SpaceChain{Bindings: []domain.SpaceChainBinding{binding}}, key) == nil {
+			chainIDs[key] = binding.ChainID
+		}
+	}
+	return chainIDs, nil
+}
+
 // requireManagementKey is the one place that decides whether a presented key
 // is a management key. Only the exact role "management" qualifies, so an empty
 // or unknown role, or a key that matches no active binding, is refused.

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -27,6 +28,8 @@ type Store interface {
 	EnsureSchema(ctx context.Context) error
 	CreateEndpoint(ctx context.Context, endpoint Endpoint) error
 	ListEndpoints(ctx context.Context, scopeType, scopeID string) ([]Endpoint, error)
+	ListEndpointsByScopes(ctx context.Context, scopeType string, scopeIDs []string, limit int) ([]Endpoint, error)
+	LatestDeliveryStatuses(ctx context.Context, endpointIDs []string) (map[string]string, error)
 	GetEndpoint(ctx context.Context, scopeType, scopeID, endpointID string) (*Endpoint, error)
 	UpdateEndpoint(ctx context.Context, endpoint Endpoint) error
 	UpdateEndpointSecret(ctx context.Context, endpoint Endpoint) error
@@ -34,6 +37,7 @@ type Store interface {
 	EnqueueEvent(ctx context.Context, event EventRecord) error
 	EnqueueTestEvent(ctx context.Context, endpoint Endpoint, event EventRecord) (Delivery, error)
 	ListDeliveries(ctx context.Context, scopeType, scopeID string, limit int) ([]Delivery, error)
+	ListEndpointDeliveries(ctx context.Context, endpointID string, limit int) ([]Delivery, error)
 	FetchDueDeliveries(ctx context.Context, limit int) ([]DeliveryJob, error)
 	MarkDeliveryDelivered(ctx context.Context, deliveryID string, httpStatus int) error
 	MarkDeliveryFailedAttempt(ctx context.Context, deliveryID string, terminal bool, nextAttemptAt time.Time, httpStatus *int, message string) error
@@ -106,6 +110,91 @@ func (s *Service) ListEndpoints(ctx context.Context, scopeType, scopeID string) 
 	out := make([]EndpointResponse, 0, len(endpoints))
 	for _, endpoint := range endpoints {
 		out = append(out, ToEndpointResponse(endpoint))
+	}
+	return out, nil
+}
+
+// maxScopedEndpoints bounds how many webhooks one ListEndpointsByScopes call returns.
+const maxScopedEndpoints = 1000
+
+// ErrTooManyEndpoints means the requested scopes hold more webhooks than one
+// answer may carry. A shortened list would hide webhooks, so none is returned.
+var ErrTooManyEndpoints = errors.New("too many webhooks in the requested scopes")
+
+// EndpointSummary is one webhook in a multi-scope list. It has no scope ID,
+// because a tenant ID can still be a working Space key.
+type EndpointSummary struct {
+	ID                 string    `json:"id"`
+	Name               string    `json:"name"`
+	URL                string    `json:"url"`
+	Enabled            bool      `json:"enabled"`
+	Events             []string  `json:"events"`
+	LastDeliveryStatus string    `json:"last_delivery_status,omitempty"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
+}
+
+// ScopeRef names one webhook scope.
+type ScopeRef struct {
+	Type string
+	ID   string
+}
+
+// ListEndpointsByScopes lists the webhooks of many scopes with the status of
+// their newest delivery. The number of queries does not depend on how many
+// scopes are requested.
+func (s *Service) ListEndpointsByScopes(ctx context.Context, scopes []ScopeRef) (map[ScopeRef][]EndpointSummary, error) {
+	idsByType := map[string][]string{}
+	requested := make(map[ScopeRef]struct{}, len(scopes))
+	for _, scope := range scopes {
+		if err := validateScope(scope.Type, scope.ID); err != nil {
+			return nil, err
+		}
+		if _, ok := requested[scope]; !ok {
+			requested[scope] = struct{}{}
+			idsByType[scope.Type] = append(idsByType[scope.Type], scope.ID)
+		}
+	}
+
+	var endpoints []Endpoint
+	for _, scopeType := range []string{ScopeTenant, ScopeChain} {
+		found, err := s.store.ListEndpointsByScopes(ctx, scopeType, idsByType[scopeType], maxScopedEndpoints+1)
+		if err != nil {
+			return nil, err
+		}
+		endpoints = append(endpoints, found...)
+	}
+	if len(endpoints) > maxScopedEndpoints {
+		return nil, ErrTooManyEndpoints
+	}
+
+	endpointIDs := make([]string, len(endpoints))
+	for i, endpoint := range endpoints {
+		endpointIDs[i] = endpoint.ID
+	}
+	statuses, err := s.store.LatestDeliveryStatuses(ctx, endpointIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make(map[ScopeRef][]EndpointSummary, len(requested))
+	for _, endpoint := range endpoints {
+		scope := ScopeRef{Type: endpoint.ScopeType, ID: endpoint.ScopeID}
+		// The database may match scope IDs loosely. Never return a webhook of a
+		// scope that was not requested byte for byte.
+		if _, ok := requested[scope]; !ok {
+			continue
+		}
+		out[scope] = append(out[scope], EndpointSummary{
+			ID:                 endpoint.ID,
+			Name:               endpoint.Name,
+			URL:                endpoint.URL,
+			Enabled:            endpoint.Enabled,
+			Events:             endpoint.Events,
+			LastDeliveryStatus: statuses[endpoint.ID],
+			CreatedAt:          endpoint.CreatedAt,
+			UpdatedAt:          endpoint.UpdatedAt,
+		})
 	}
 	return out, nil
 }
@@ -219,6 +308,15 @@ func (s *Service) ListDeliveries(ctx context.Context, scopeType, scopeID string,
 		return nil, err
 	}
 	return s.store.ListDeliveries(ctx, scopeType, scopeID, limit)
+}
+
+// ListEndpointDeliveries lists the newest deliveries of one webhook in a scope.
+func (s *Service) ListEndpointDeliveries(ctx context.Context, scopeType, scopeID, endpointID string, limit int) ([]Delivery, error) {
+	endpoint, err := s.getEndpoint(ctx, scopeType, scopeID, endpointID)
+	if err != nil {
+		return nil, err
+	}
+	return s.store.ListEndpointDeliveries(ctx, endpoint.ID, limit)
 }
 
 func (s *Service) Enqueue(ctx context.Context, scope EventScope, eventType string, data any) error {

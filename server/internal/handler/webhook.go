@@ -270,7 +270,13 @@ func (s *Server) listWebhookDeliveries(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	deliveries, err := s.webhooks.ListDeliveries(r.Context(), scopeType, scopeID, limit)
+	var deliveries []webhook.Delivery
+	var err error
+	if webhookID := strings.TrimSpace(r.URL.Query().Get("webhook_id")); webhookID != "" {
+		deliveries, err = s.webhooks.ListEndpointDeliveries(r.Context(), scopeType, scopeID, webhookID, limit)
+	} else {
+		deliveries, err = s.webhooks.ListDeliveries(r.Context(), scopeType, scopeID, limit)
+	}
 	if err != nil {
 		s.handleError(r.Context(), w, err)
 		return

@@ -73,6 +73,10 @@ type SpaceChainRepo interface {
 
 	CreateBinding(ctx context.Context, binding *domain.SpaceChainBinding) error
 	ListBindings(ctx context.Context, chainID string) ([]domain.SpaceChainBinding, error)
+	// ListActiveBindingsByKeys returns the enabled bindings of active chains that
+	// hold one of the keys. The database may match keys loosely, so callers must
+	// compare them again.
+	ListActiveBindingsByKeys(ctx context.Context, keys []string) ([]domain.SpaceChainBinding, error)
 	DisableBinding(ctx context.Context, chainID, bindingID, disabledByUserID string) error
 
 	ListNodes(ctx context.Context, chainID string) ([]domain.SpaceChainNode, error)
