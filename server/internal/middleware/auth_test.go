@@ -840,6 +840,10 @@ func (r *stubSpaceChainRepo) RemoveNodeByExternalSpaceID(context.Context, string
 	return nil
 }
 
+func (r *stubSpaceChainRepo) ListActiveBindingsByKeys(context.Context, []string) ([]domain.SpaceChainBinding, error) {
+	return nil, nil
+}
+
 func (r *stubSpaceChainRepo) KeyStatus(context.Context, string) (domain.KeyStatus, error) {
 	return "", nil
 }

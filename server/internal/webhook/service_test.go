@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -250,6 +251,23 @@ func (s *fakeStore) ListDeliveries(context.Context, string, string, int) ([]Deli
 	return nil, nil
 }
 
+func (s *fakeStore) ListEndpointDeliveries(context.Context, string, int) ([]Delivery, error) {
+	return nil, nil
+}
+
+func (s *fakeStore) ListEndpointsByScopes(_ context.Context, scopeType string, scopeIDs []string, limit int) ([]Endpoint, error) {
+	var out []Endpoint
+	for _, id := range scopeIDs {
+		found, _ := s.ListEndpoints(context.Background(), scopeType, id)
+		out = append(out, found...)
+	}
+	return out[:min(limit, len(out))], nil
+}
+
+func (s *fakeStore) LatestDeliveryStatuses(context.Context, []string) (map[string]string, error) {
+	return map[string]string{}, nil
+}
+
 func (s *fakeStore) FetchDueDeliveries(context.Context, int) ([]DeliveryJob, error) {
 	return nil, nil
 }
@@ -258,4 +276,34 @@ func (s *fakeStore) MarkDeliveryDelivered(context.Context, string, int) error { 
 
 func (s *fakeStore) MarkDeliveryFailedAttempt(context.Context, string, bool, time.Time, *int, string) error {
 	return nil
+}
+
+func TestListEndpointsByScopesReturnsOnlyRequestedScopes(t *testing.T) {
+	ctx := context.Background()
+	store := newFakeStore()
+	svc := NewService(store, fakeProtector{}, true)
+	for _, scopeID := range []string{"tenant-1", "tenant-2"} {
+		if _, err := svc.CreateEndpoint(ctx, CreateEndpointInput{ScopeType: ScopeTenant, ScopeID: scopeID, Name: "hook", URL: "https://example.com/hooks", Enabled: true, Events: []string{EventMemoryAdded}}); err != nil {
+			t.Fatalf("CreateEndpoint() error = %v", err)
+		}
+	}
+	got, err := svc.ListEndpointsByScopes(ctx, []ScopeRef{{Type: ScopeTenant, ID: "tenant-1"}, {Type: ScopeChain, ID: "tenant-2"}})
+	if err != nil {
+		t.Fatalf("ListEndpointsByScopes() error = %v", err)
+	}
+	if len(got) != 1 || len(got[ScopeRef{Type: ScopeTenant, ID: "tenant-1"}]) != 1 {
+		t.Fatalf("scopes = %d, want only tenant-1", len(got))
+	}
+}
+
+func TestListEndpointsByScopesNeverShortensTheList(t *testing.T) {
+	store := newFakeStore()
+	for i := range maxScopedEndpoints + 1 {
+		id := strconv.Itoa(i)
+		store.endpoints[id] = Endpoint{ID: id, ScopeType: ScopeTenant, ScopeID: "tenant-1"}
+	}
+	svc := NewService(store, fakeProtector{}, true)
+	if got, err := svc.ListEndpointsByScopes(context.Background(), []ScopeRef{{Type: ScopeTenant, ID: "tenant-1"}}); !errors.Is(err, ErrTooManyEndpoints) || got != nil {
+		t.Fatalf("ListEndpointsByScopes() = %d scopes, error %v, want ErrTooManyEndpoints", len(got), err)
+	}
 }

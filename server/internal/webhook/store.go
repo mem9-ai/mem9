@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 
 	"github.com/qiffang/mnemos/server/internal/domain"
@@ -33,6 +34,28 @@ func (s *SQLStore) EnsureSchema(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("ensure webhook schema: %w", err)
 		}
+	}
+	return nil
+}
+
+// EnsureDeliveryIndex adds the index that finds the newest deliveries of a
+// webhook to a table created before the index existed. It only makes reads
+// faster and can take long on a large table, so a start must not wait for it or
+// fail because of it.
+func (s *SQLStore) EnsureDeliveryIndex(ctx context.Context) error {
+	query := `CREATE INDEX idx_webhook_deliveries_endpoint ON webhook_deliveries (endpoint_id, created_at, id)`
+	if s.backend == "postgres" || s.backend == "db9" {
+		query = strings.Replace(query, "CREATE INDEX", "CREATE INDEX IF NOT EXISTS", 1)
+	}
+	_, err := s.db.ExecContext(ctx, query)
+	// MySQL has no IF NOT EXISTS for indexes. Another instance may also have
+	// created it first.
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1061 {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("create webhook delivery index: %w", err)
 	}
 	return nil
 }
@@ -77,6 +100,67 @@ func (s *SQLStore) ListEndpoints(ctx context.Context, scopeType, scopeID string)
 	}
 	defer rows.Close()
 	return scanEndpoints(rows)
+}
+
+// ListEndpointsByScopes returns at most limit endpoints of the given scopes.
+func (s *SQLStore) ListEndpointsByScopes(ctx context.Context, scopeType string, scopeIDs []string, limit int) ([]Endpoint, error) {
+	if len(scopeIDs) == 0 {
+		return nil, nil
+	}
+	inClause, args := placeholders(scopeIDs)
+	args = append([]any{scopeType}, args...)
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx,
+		s.rebind(`SELECT id, scope_type, scope_id, name, url, enabled, events_json, secret_ciphertext, created_at, updated_at, deleted_at
+			FROM webhook_endpoints
+			WHERE scope_type = ? AND scope_id IN (`+inClause+`) AND deleted_at IS NULL
+			ORDER BY created_at DESC, id DESC
+			LIMIT ?`),
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list webhook endpoints by scopes: %w", err)
+	}
+	defer rows.Close()
+	return scanEndpoints(rows)
+}
+
+// LatestDeliveryStatuses returns the status of the newest delivery of each
+// endpoint. Endpoints without a delivery are left out.
+func (s *SQLStore) LatestDeliveryStatuses(ctx context.Context, endpointIDs []string) (map[string]string, error) {
+	const endpointsPerQuery = 100
+	statuses := make(map[string]string, len(endpointIDs))
+	for start := 0; start < len(endpointIDs); start += endpointsPerQuery {
+		chunk := endpointIDs[start:min(start+endpointsPerQuery, len(endpointIDs))]
+		// One LIMIT 1 read per endpoint uses idx_webhook_deliveries_endpoint, so
+		// the cost does not grow with the delivery history.
+		branches := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			branches[i] = `(SELECT endpoint_id, status FROM webhook_deliveries WHERE endpoint_id = ? ORDER BY created_at DESC, id DESC LIMIT 1)`
+			args[i] = id
+		}
+		if err := s.scanStatuses(ctx, strings.Join(branches, " UNION ALL "), args, statuses); err != nil {
+			return nil, fmt.Errorf("list latest webhook delivery statuses: %w", err)
+		}
+	}
+	return statuses, nil
+}
+
+func (s *SQLStore) scanStatuses(ctx context.Context, query string, args []any, statuses map[string]string) error {
+	rows, err := s.db.QueryContext(ctx, s.rebind(query), args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var endpointID, status string
+		if err := rows.Scan(&endpointID, &status); err != nil {
+			return err
+		}
+		statuses[endpointID] = status
+	}
+	return rows.Err()
 }
 
 func (s *SQLStore) GetEndpoint(ctx context.Context, scopeType, scopeID, endpointID string) (*Endpoint, error) {
@@ -210,6 +294,32 @@ func (s *SQLStore) ListDeliveries(ctx context.Context, scopeType, scopeID string
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list webhook deliveries: %w", err)
+	}
+	defer rows.Close()
+	return scanDeliveries(rows)
+}
+
+// ListEndpointDeliveries returns the newest deliveries of one endpoint. The
+// caller must have checked that the endpoint belongs to the requested scope.
+func (s *SQLStore) ListEndpointDeliveries(ctx context.Context, endpointID string, limit int) ([]Delivery, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := s.db.QueryContext(ctx,
+		s.rebind(`SELECT d.id, d.event_id, d.endpoint_id, e.event_type, e.scope_type, e.scope_id,
+				d.status, d.attempt_count, d.next_attempt_at, d.last_http_status, d.last_error,
+				d.delivered_at, d.created_at, d.updated_at
+			FROM (SELECT * FROM webhook_deliveries
+				WHERE endpoint_id = ?
+				ORDER BY created_at DESC, id DESC
+				LIMIT ?) AS d
+			INNER JOIN webhook_events AS e ON e.id = d.event_id
+			ORDER BY d.created_at DESC, d.id DESC`),
+		endpointID,
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list webhook endpoint deliveries: %w", err)
 	}
 	defer rows.Close()
 	return scanDeliveries(rows)
@@ -485,6 +595,7 @@ func (s *SQLStore) schemaStatements() []string {
 			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
 			INDEX idx_webhook_deliveries_poll (status, next_attempt_at),
 			INDEX idx_webhook_deliveries_event (event_id),
+			INDEX idx_webhook_deliveries_endpoint (endpoint_id, created_at, id),
 			CONSTRAINT fk_webhook_deliveries_event FOREIGN KEY (event_id) REFERENCES webhook_events(id),
 			CONSTRAINT fk_webhook_deliveries_endpoint FOREIGN KEY (endpoint_id) REFERENCES webhook_endpoints(id)
 		)`,

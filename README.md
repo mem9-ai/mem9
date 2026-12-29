@@ -132,9 +132,9 @@ Prefer `v1alpha2` for all new integrations. It uses `X-API-Key` and is the prima
 | `GET/PATCH/DELETE` | `/v1alpha2/mem9s/webhooks/{webhookID}` | Get, update, or delete a Space webhook |
 | `POST` | `/v1alpha2/mem9s/webhooks/{webhookID}/test` | Queue a signed test delivery |
 | `POST` | `/v1alpha2/mem9s/webhooks/{webhookID}/rotate-secret` | Rotate the webhook signing secret. The new secret is returned once |
-| `GET` | `/v1alpha2/mem9s/webhook-deliveries` | List recent Space webhook deliveries |
+| `GET` | `/v1alpha2/mem9s/webhook-deliveries` | List recent Space webhook deliveries, optionally of one `webhook_id` |
 | `GET/POST` | `/v1alpha2/space-chains/{chainID}/webhooks` | Space Chain webhook management. Requires the `chain_` management key in `X-API-Key` |
-| `GET` | `/v1alpha2/space-chains/{chainID}/webhook-deliveries` | List recent Space Chain webhook deliveries |
+| `GET` | `/v1alpha2/space-chains/{chainID}/webhook-deliveries` | List recent Space Chain webhook deliveries, optionally of one `webhook_id` |
 
 Webhook events and delivery behavior are documented in [docs/webhooks-api-design.md](docs/webhooks-api-design.md). v1 emits `memory.added`, `memory.deleted`, and `space_chain.fact_routed`.
 

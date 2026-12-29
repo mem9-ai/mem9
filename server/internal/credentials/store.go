@@ -198,3 +198,103 @@ func (s *Store) insertKey(ctx context.Context, db keyExecer, tenantID, apiKey st
 func optionalString(value string) sql.NullString {
 	return sql.NullString{String: value, Valid: value != ""}
 }
+
+// LookupActive resolves many Space keys in a fixed number of queries. The result
+// maps each accepted key, exactly as passed in, to its tenant ID. Keys that are
+// unknown or belong to an inactive or deleted Space are left out. It follows the
+// same version order and exact legacy fallback as Lookup.
+func (s *Store) LookupActive(ctx context.Context, keys []string) (map[string]string, error) {
+	if s == nil {
+		return nil, errors.New("space credential store unavailable")
+	}
+	tenantIDs := make(map[string]string, len(keys))
+	pending := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		if key != "" && key == strings.TrimSpace(key) && !IsInternalTenantID(key) {
+			pending[key] = struct{}{}
+		}
+	}
+
+	for _, version := range s.keys.versions() {
+		if len(pending) == 0 {
+			break
+		}
+		byDigest := make(map[string]string, len(pending))
+		args := make([]any, 0, len(pending)+1)
+		args = append(args, version)
+		for key := range pending {
+			digest := s.keys.digest(version, key)
+			byDigest[string(digest)] = key
+			args = append(args, digest)
+		}
+		err := s.eachPair(ctx, "SELECT key_hash, tenant_id FROM space_keys WHERE hash_version = ? AND key_hash IN ("+marks(len(byDigest))+")", args, func(digest []byte, tenantID string) {
+			if key, ok := byDigest[string(digest)]; ok && tenantID != "" {
+				tenantIDs[key] = tenantID
+				delete(pending, key)
+			}
+		})
+		if err != nil {
+			return nil, errors.New("credential lookup failed")
+		}
+	}
+
+	if len(pending) > 0 {
+		args := make([]any, 0, len(pending))
+		for key := range pending {
+			args = append(args, key)
+		}
+		err := s.eachPair(ctx, `SELECT t.id, t.id FROM tenants t
+LEFT JOIN space_keys k ON k.tenant_id = t.id WHERE t.id IN (`+marks(len(args))+`) AND k.id IS NULL`, args, func(_ []byte, tenantID string) {
+			// Compare the stored bytes too, as Lookup does.
+			if _, ok := pending[tenantID]; ok {
+				tenantIDs[tenantID] = tenantID
+			}
+		})
+		if err != nil {
+			return nil, errors.New("legacy credential lookup failed")
+		}
+	}
+	if len(tenantIDs) == 0 {
+		return tenantIDs, nil
+	}
+
+	args := make([]any, 0, len(tenantIDs)+1)
+	args = append(args, string(domain.TenantActive))
+	for _, tenantID := range tenantIDs {
+		args = append(args, tenantID)
+	}
+	active := make(map[string]struct{}, len(tenantIDs))
+	err := s.eachPair(ctx, "SELECT id, id FROM tenants WHERE status = ? AND deleted_at IS NULL AND id IN ("+marks(len(tenantIDs))+")", args, func(_ []byte, tenantID string) {
+		active[tenantID] = struct{}{}
+	})
+	if err != nil {
+		return nil, errors.New("space status lookup failed")
+	}
+	for key, tenantID := range tenantIDs {
+		if _, ok := active[tenantID]; !ok {
+			delete(tenantIDs, key)
+		}
+	}
+	return tenantIDs, nil
+}
+
+func (s *Store) eachPair(ctx context.Context, query string, args []any, visit func([]byte, string)) error {
+	rows, err := s.db.QueryContext(ctx, s.query(query), args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var first []byte
+		var second string
+		if err := rows.Scan(&first, &second); err != nil {
+			return err
+		}
+		visit(first, second)
+	}
+	return rows.Err()
+}
+
+func marks(n int) string {
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}

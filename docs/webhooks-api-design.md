@@ -149,6 +149,23 @@ Space Chain scope, using `chain_` management key:
 - `POST /v1alpha2/space-chains/{chainID}/webhooks/{webhookID}/rotate-secret`
 - `GET /v1alpha2/space-chains/{chainID}/webhook-deliveries`
 
+Both `webhook-deliveries` routes accept `webhook_id` to return the newest deliveries of one webhook.
+
+Many scopes at once, for a trusted control plane on a private network:
+
+- `POST /internal/v1/webhooks/query`
+
+```json
+{
+  "scopes": [
+    { "ref": "space-1", "api_key": "<Space key>" },
+    { "ref": "chain-1", "api_key": "<management key>", "chain_id": "..." }
+  ]
+}
+```
+
+It takes 1 to 100 scopes and returns one result per `ref`, with the webhooks of that scope and `last_delivery_status`. Each key gives access to its own scope only. `found` is `false` for every kind of unusable key. If the scopes hold more than 1,000 webhooks the answer is `422` with code `too_many_webhooks`, never a shortened list. The route reads only the control-plane database and never opens a Space database. Keep `/internal` off the public internet.
+
 Create request:
 
 ```json
@@ -213,6 +230,9 @@ Consumers should verify the timestamp tolerance, recompute with the current sign
 - status, attempt count, retry schedule
 - latest HTTP status or error
 - delivered timestamp
+- `idx_webhook_deliveries_endpoint` finds the newest deliveries of a webhook
+
+The server adds that index in the background after it starts, if the table does not have it yet. Until the log says `webhook delivery index ready`, reads by webhook work but slow down as the delivery history grows. A failure is logged and does not stop the server; the next start tries again.
 
 ## Delivery State Machine
 
@@ -239,7 +259,7 @@ Space webhooks are bound to a tenant and only observe that Space. Space Chain we
 
 ## Console Integration
 
-`mem9-console-server` proxies webhook CRUD/test/rotate/delivery calls to mem9 using the current Space API key or Chain management key. It also exposes project-level aggregation endpoints by reading the console project Spaces and Space Chains, then calling mem9 for each resource.
+`mem9-console-server` proxies webhook CRUD/test/rotate/delivery calls to mem9 using the current Space API key or Chain management key. It also exposes project-level webhook lists. `POST /internal/v1/webhooks/query` lets it read many scopes without one call per resource.
 
 `mem9-console-fe` renders a project-level `/console/webhooks` page from those aggregation APIs. It never calls mem9 directly and never stores webhook secrets.
 

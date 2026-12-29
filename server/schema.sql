@@ -291,6 +291,7 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
   updated_at       TIMESTAMP   NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX idx_webhook_deliveries_poll (status, next_attempt_at),
   INDEX idx_webhook_deliveries_event (event_id),
+  INDEX idx_webhook_deliveries_endpoint (endpoint_id, created_at, id),
   CONSTRAINT fk_webhook_deliveries_event FOREIGN KEY (event_id) REFERENCES webhook_events(id),
   CONSTRAINT fk_webhook_deliveries_endpoint FOREIGN KEY (endpoint_id) REFERENCES webhook_endpoints(id)
 );

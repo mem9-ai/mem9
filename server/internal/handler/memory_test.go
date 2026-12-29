@@ -818,6 +818,18 @@ func (s *captureWebhookStore) EnqueueEvent(_ context.Context, event webhook.Even
 func (s *captureWebhookStore) EnqueueTestEvent(context.Context, webhook.Endpoint, webhook.EventRecord) (webhook.Delivery, error) {
 	return webhook.Delivery{}, nil
 }
+func (*captureWebhookStore) ListEndpointsByScopes(context.Context, string, []string, int) ([]webhook.Endpoint, error) {
+	return nil, nil
+}
+
+func (*captureWebhookStore) LatestDeliveryStatuses(context.Context, []string) (map[string]string, error) {
+	return nil, nil
+}
+
+func (*captureWebhookStore) ListEndpointDeliveries(context.Context, string, int) ([]webhook.Delivery, error) {
+	return nil, nil
+}
+
 func (s *captureWebhookStore) ListDeliveries(context.Context, string, string, int) ([]webhook.Delivery, error) {
 	return nil, nil
 }

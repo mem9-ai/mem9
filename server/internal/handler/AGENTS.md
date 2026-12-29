@@ -22,6 +22,7 @@ cd server && go test -race -count=1 -run TestFunctionName ./internal/handler/
 | Confidence recall scoring and query classification | `recall.go` |
 | Space Chain runtime routing and recall | `chain_runtime.go` |
 | Webhook CRUD (Space + Chain scoped) | `webhook.go` |
+| Webhooks of many scopes at once (`POST /internal/v1/webhooks/query`) | `webhook_query.go` |
 | Webhook event enqueueing | `webhook_events.go` |
 | Space Chain response views: read views (masked chain keys, role, no Space keys) and the create and issue-key responses, the only ones that carry a plaintext chain key | `space_chain_view.go` |
 | Space Chain create gate: the credential check on `POST /v1alpha2/space-chains` (option `WithSpaceChainCreateGate` is in `handler.go`) | `space_chain.go` |

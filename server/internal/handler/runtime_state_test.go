@@ -359,6 +359,10 @@ func (r *runtimeStateSpaceChainRepo) UpdateNodeRoutingPolicy(context.Context, st
 func (r *runtimeStateSpaceChainRepo) RemoveNodeByExternalSpaceID(context.Context, string) error {
 	return nil
 }
+func (r *runtimeStateSpaceChainRepo) ListActiveBindingsByKeys(context.Context, []string) ([]domain.SpaceChainBinding, error) {
+	return nil, nil
+}
+
 func (r *runtimeStateSpaceChainRepo) KeyStatus(context.Context, string) (domain.KeyStatus, error) {
 	if r.err != nil {
 		return "", r.err

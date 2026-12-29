@@ -103,6 +103,12 @@ func (s *TenantService) RevokeSpaceKey(ctx context.Context, apiKey string) (stri
 	return s.credentials.Revoke(ctx, apiKey)
 }
 
+// ResolveActiveSpaceKeys maps each usable Space key to its tenant ID, reading only
+// the control-plane database. Unknown keys and inactive Spaces are left out.
+func (s *TenantService) ResolveActiveSpaceKeys(ctx context.Context, apiKeys []string) (map[string]string, error) {
+	return s.credentials.LookupActive(ctx, apiKeys)
+}
+
 // KeyStatus validates a candidate API key against the control-plane tenant row.
 func (s *TenantService) KeyStatus(ctx context.Context, apiKey string) (domain.KeyStatus, error) {
 	result, err := s.ResolveAPIKeyStatus(ctx, apiKey)

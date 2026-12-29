@@ -1537,6 +1537,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/WebhookDeliveryLimit"
+          },
+          {
+            "$ref": "#/components/parameters/WebhookDeliveryWebhookID"
           }
         ],
         "responses": {
@@ -1934,6 +1937,9 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/WebhookDeliveryLimit"
+          },
+          {
+            "$ref": "#/components/parameters/WebhookDeliveryWebhookID"
           }
         ],
         "responses": {
@@ -2266,6 +2272,15 @@
           "minimum": 1,
           "maximum": 200,
           "default": 50
+        }
+      },
+      "WebhookDeliveryWebhookID": {
+        "name": "webhook_id",
+        "in": "query",
+        "required": false,
+        "description": "Return only the deliveries of this webhook. A webhook outside the scope of the key returns 404.",
+        "schema": {
+          "type": "string"
         }
       }
     },
