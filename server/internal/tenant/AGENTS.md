@@ -30,6 +30,7 @@ cd server && go test -race -count=1 -run TestFunctionName ./internal/tenant/
 - `Provisioner` implementations return tenant-facing IDs separately from provider cluster IDs.
 - Keep provider-specific API behavior behind the `Provisioner` interface.
 - Initialize tenant schema through `InitSchema()` instead of scattering DDL.
+- The pool cannot see work between two queries. Never close a handle that `Get` has returned; retire it, and it closes after `HandleGrace`.
 - Preserve claim URL and expiration behavior for TiDB Zero tenants.
 
 ## Anti-patterns

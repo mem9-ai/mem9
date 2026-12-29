@@ -3,6 +3,7 @@ package tenant
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -11,13 +12,23 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/qiffang/mnemos/server/internal/logsafe"
+	"github.com/qiffang/mnemos/server/internal/metrics"
 )
+
+// ErrPoolFull means every slot of the pool is taken by another tenant. It says
+// nothing about the tenant database itself, so callers can try again later.
+var ErrPoolFull = errors.New("tenant pool: total limit reached")
+
+// HandleGrace is how long a handle from Get keeps working after the pool has let
+// go of it. Work that keeps a handle past its request must finish within it.
+const HandleGrace = time.Hour
 
 var sqlOpen = sql.Open
 
 type TenantPool struct {
 	mu             sync.RWMutex
 	conns          map[string]*tenantConn
+	retired        []retiredHandle
 	maxIdle        int
 	maxOpen        int
 	lifetime       time.Duration
@@ -35,6 +46,14 @@ type tenantConn struct {
 	db       *sql.DB
 	lastUsed time.Time
 	tenantID string
+}
+
+// retiredHandle is a handle the pool no longer hands out. Callers may still hold
+// it between two queries, which the pool cannot see, so it stays open for
+// HandleGrace instead of being closed at once.
+type retiredHandle struct {
+	db      *sql.DB
+	closeAt time.Time
 }
 
 type PoolConfig struct {
@@ -108,6 +127,10 @@ func (p *TenantPool) Get(ctx context.Context, tenantID string, dsn string) (*sql
 			}
 			p.mu.Unlock()
 			return conn.db, nil
+		} else if ctx.Err() != nil {
+			// The caller gave up. That says nothing about the handle, which other
+			// requests share.
+			return nil, ctx.Err()
 		} else {
 			slog.ErrorContext(ctx, "tenant pool cached ping failed",
 				"tenant_id", logsafe.TenantID(tenantID),
@@ -156,7 +179,8 @@ func (p *TenantPool) openTenantDB(tenantID string, dsn string) (*sql.DB, error) 
 	}
 	if len(p.conns)+p.opening >= p.totalLimit {
 		p.mu.Unlock()
-		return nil, fmt.Errorf("tenant pool: total limit %d reached", p.totalLimit)
+		metrics.TenantPoolRejectionsTotal.Inc()
+		return nil, fmt.Errorf("%w (%d)", ErrPoolFull, p.totalLimit)
 	}
 	p.opening++
 	p.mu.Unlock()
@@ -223,12 +247,15 @@ func (p *TenantPool) Close() {
 	close(p.stopCh)
 
 	p.mu.Lock()
-	conns := p.conns
-	p.conns = make(map[string]*tenantConn)
+	conns, retired := p.conns, p.retired
+	p.conns, p.retired = make(map[string]*tenantConn), nil
 	p.mu.Unlock()
 
 	for _, conn := range conns {
 		_ = conn.db.Close()
+	}
+	for _, handle := range retired {
+		_ = handle.db.Close()
 	}
 }
 
@@ -236,12 +263,12 @@ func (p *TenantPool) Remove(tenantID string) {
 	p.mu.Lock()
 	conn, ok := p.conns[tenantID]
 	if ok {
-		delete(p.conns, tenantID)
+		p.retireLocked(conn)
 	}
 	p.mu.Unlock()
 
 	if ok {
-		_ = conn.db.Close()
+		dropIdleConns(conn.db)
 	}
 }
 
@@ -256,11 +283,24 @@ func (p *TenantPool) removeIfMatch(tenantID string, expected *tenantConn) bool {
 		p.mu.Unlock()
 		return false
 	}
-	delete(p.conns, tenantID)
+	p.retireLocked(expected)
 	p.mu.Unlock()
 
-	_ = expected.db.Close()
+	dropIdleConns(expected.db)
 	return true
+}
+
+// retireLocked takes conn out of the pool and schedules its close. The caller
+// holds p.mu and then calls dropIdleConns without it.
+func (p *TenantPool) retireLocked(conn *tenantConn) {
+	delete(p.conns, conn.tenantID)
+	p.retired = append(p.retired, retiredHandle{db: conn.db, closeAt: time.Now().Add(HandleGrace)})
+}
+
+// dropIdleConns makes a retired handle keep a connection only while a query uses
+// it, so waiting for its close costs no database connections.
+func dropIdleConns(db *sql.DB) {
+	db.SetMaxIdleConns(-1)
 }
 
 func (p *TenantPool) Stats() map[string]time.Time {
@@ -286,27 +326,66 @@ func (p *TenantPool) evictLoop() {
 	for {
 		select {
 		case <-ticker.C:
-			p.evictIdle()
+			now := time.Now()
+			p.evictIdle(now)
+			p.closeRetired(now)
+			p.reportHandles()
 		case <-p.stopCh:
 			return
 		}
 	}
 }
 
-func (p *TenantPool) evictIdle() {
-	cutoff := time.Now().Add(-p.idleTimeout)
-	var toClose []*sql.DB
+// evictIdle retires handles that no request has asked for within the idle
+// timeout. Work that got its handle earlier may still be running.
+func (p *TenantPool) evictIdle(now time.Time) {
+	cutoff := now.Add(-p.idleTimeout)
+	var evicted []*sql.DB
 
 	p.mu.Lock()
-	for tenantID, conn := range p.conns {
+	for _, conn := range p.conns {
 		if conn.lastUsed.Before(cutoff) {
-			delete(p.conns, tenantID)
-			toClose = append(toClose, conn.db)
+			p.retireLocked(conn)
+			evicted = append(evicted, conn.db)
 		}
 	}
 	p.mu.Unlock()
 
-	for _, db := range toClose {
+	for _, db := range evicted {
+		dropIdleConns(db)
+	}
+}
+
+func (p *TenantPool) closeRetired(now time.Time) {
+	var due []*sql.DB
+
+	p.mu.Lock()
+	kept := p.retired[:0]
+	for _, handle := range p.retired {
+		if now.Before(handle.closeAt) {
+			kept = append(kept, handle)
+		} else {
+			due = append(due, handle.db)
+		}
+	}
+	clear(p.retired[len(kept):])
+	p.retired = kept
+	p.mu.Unlock()
+
+	for _, db := range due {
+		if inUse := db.Stats().InUse; inUse > 0 {
+			slog.Warn("closing a tenant database handle that is still in use", "in_use", inUse)
+		}
 		_ = db.Close()
 	}
+}
+
+func (p *TenantPool) reportHandles() {
+	p.mu.RLock()
+	active, retired := len(p.conns), len(p.retired)
+	p.mu.RUnlock()
+
+	metrics.TenantPoolHandles.WithLabelValues("active").Set(float64(active))
+	metrics.TenantPoolHandles.WithLabelValues("retired").Set(float64(retired))
+	metrics.TenantPoolLimit.Set(float64(p.totalLimit))
 }

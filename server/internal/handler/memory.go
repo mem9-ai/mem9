@@ -28,6 +28,10 @@ var (
 	syncIngestTimeout = 9 * time.Minute
 )
 
+// acceptedWriteTimeout bounds work that continues after a 202 response. It must
+// stay below tenant.HandleGrace, or the tenant database can close underneath it.
+const acceptedWriteTimeout = 30 * time.Minute
+
 type createMemoryRequest struct {
 	Content            string                  `json:"content,omitempty"`
 	MemoryType         string                  `json:"memory_type,omitempty"`
@@ -192,7 +196,9 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			go func(lease *runtimeusage.OperationLease) {
-				result, err := s.ingestMessages(context.Background(), auth, svc, ingestReq, chainAuth)
+				ctx, cancel := context.WithTimeout(context.Background(), acceptedWriteTimeout)
+				defer cancel()
+				result, err := s.ingestMessages(ctx, auth, svc, ingestReq, chainAuth)
 				if err != nil {
 					if s.runtimeUsageEnabled() {
 						s.afterRuntimeUsageMemoryCreateFailure(r.Context(), lease, err)
@@ -422,8 +428,10 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 		routingTargets := chainRoutingTargets(chainAuth)
 		go func(auth, chainAuth *domain.AuthInfo, lease *runtimeusage.OperationLease, agentName, actorAgentID, appID, sessionID, content string, tags []string, metadata json.RawMessage, routingTargets []service.RoutingTarget) {
 			// s.persistContentSession(context.Background(), auth, svc, sessionID, actorAgentID, content, metadata)
+			ctx, cancel := context.WithTimeout(context.Background(), acceptedWriteTimeout)
+			defer cancel()
 			if len(routingTargets) > 0 && svc.ingest.HasLLM() {
-				result, err := s.createSmartContentWithRouting(context.Background(), chainAuth, svc, routingTargets, agentName, actorAgentID, appID, sessionID, content, tags, metadata)
+				result, err := s.createSmartContentWithRouting(ctx, chainAuth, svc, routingTargets, agentName, actorAgentID, appID, sessionID, content, tags, metadata)
 				if err != nil {
 					if s.runtimeUsageEnabled() {
 						s.afterRuntimeUsageMemoryCreateFailure(r.Context(), lease, err)
@@ -460,7 +468,7 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 				s.afterSuccessfulWrite(auth, svc, written)
 				return
 			}
-			mem, written, err := svc.memory.Create(context.Background(), actorAgentID, appID, content, tags, metadata)
+			mem, written, err := svc.memory.Create(ctx, actorAgentID, appID, content, tags, metadata)
 			if err != nil {
 				if s.runtimeUsageEnabled() {
 					s.afterRuntimeUsageMemoryCreateFailure(r.Context(), lease, err)
