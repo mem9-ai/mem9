@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -340,14 +341,25 @@ func (m *manager) reservationRetryDelay(retry int, reservationErr *reservationEr
 		upper = maximum
 	}
 
-	delay := minimum
-	if width := int64(upper-minimum) + 1; width > 1 {
-		delay += time.Duration(m.randomInt64N(width))
+	floor := minimum
+	if (reservationErr.upstreamStatus == http.StatusTooManyRequests ||
+		reservationErr.upstreamStatus == http.StatusServiceUnavailable) &&
+		reservationErr.retryAfter > floor {
+		floor = reservationErr.retryAfter
 	}
-	if reservationErr.upstreamStatus == http.StatusTooManyRequests && reservationErr.retryAfter > delay {
-		return reservationErr.retryAfter
+
+	var offset time.Duration
+	if span := upper - minimum; span > 0 {
+		if span < math.MaxInt64 {
+			offset = time.Duration(m.randomInt64N(int64(span) + 1))
+		} else {
+			offset = time.Duration(m.randomInt64N(math.MaxInt64))
+		}
 	}
-	return delay
+	if offset > math.MaxInt64-floor {
+		return math.MaxInt64
+	}
+	return floor + offset
 }
 
 func waitForContext(ctx context.Context, delay time.Duration) error {
