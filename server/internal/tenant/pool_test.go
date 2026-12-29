@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -144,6 +145,7 @@ func cacheTenantConn(pool *TenantPool, tenantID string, db *sql.DB) {
 	pool.mu.Lock()
 	pool.conns[tenantID] = &tenantConn{
 		db:       db,
+		dsn:      tenantID,
 		lastUsed: time.Now(),
 		tenantID: tenantID,
 	}
@@ -298,19 +300,261 @@ func TestPool_Close_Idempotent(t *testing.T) {
 	}
 }
 
-func TestPool_TotalLimit(t *testing.T) {
+func TestPool_FullPoolMakesRoomForAnotherTenant(t *testing.T) {
+	pool := NewPool(PoolConfig{TotalLimit: 2})
+	defer pool.Close()
+	var opens atomic.Int32
+	withSQLOpen(t, func(_, dsn string) (*sql.DB, error) {
+		opens.Add(1)
+		if dsn == "broken" {
+			return sql.OpenDB(&testConnector{connectErr: errors.New("unreachable")}), nil
+		}
+		return sql.OpenDB(&testConnector{}), nil
+	})
+	get := func(tenantID string) *sql.DB {
+		t.Helper()
+		db, err := pool.Get(context.Background(), tenantID, tenantID)
+		if err != nil {
+			t.Fatalf("Get(%s) error = %v", tenantID, err)
+		}
+		return db
+	}
+	cached := func(want ...string) {
+		t.Helper()
+		stats := pool.Stats()
+		if len(stats) != len(want) {
+			t.Fatalf("cached tenants = %v, want %v", stats, want)
+		}
+		for _, tenantID := range want {
+			if _, ok := stats[tenantID]; !ok {
+				t.Fatalf("cached tenants = %v, want %v", stats, want)
+			}
+		}
+	}
+
+	oldest := get("a")
+	get("b")
+	if _, err := pool.Get(context.Background(), "broken", "broken"); err == nil {
+		t.Fatal("expected an error for the unreachable tenant")
+	}
+	cached("a", "b") // a failed open pushes nobody out
+
+	get("c")
+	cached("b", "c")
+	if err := oldest.PingContext(context.Background()); err != nil {
+		t.Fatalf("the evicted handle no longer works for its holder: %v", err)
+	}
+	if idle := oldest.Stats().Idle; idle != 0 {
+		t.Fatalf("the evicted handle keeps %d idle connections", idle)
+	}
+
+	before := opens.Load()
+	if again := get("a"); again != oldest || opens.Load() != before {
+		t.Fatal("a returning tenant did not get its handle back")
+	}
+	cached("a", "c")
+	if idle := oldest.Stats().Idle; idle != 1 {
+		t.Fatalf("the returned handle has %d idle connections, want the one just checked", idle)
+	}
+}
+
+func TestPool_BrokenHandleIsNotTriedAgain(t *testing.T) {
 	pool := NewPool(PoolConfig{TotalLimit: 1})
 	defer pool.Close()
+	connector := &testConnector{pingErr: errors.New("gone")}
+	withSQLOpen(t, func(string, string) (*sql.DB, error) { return nil, errors.New("unreachable") })
+	cacheTenantConn(pool, "tenant-1", sql.OpenDB(connector))
 
-	db := sql.OpenDB(&testConnector{})
-	cacheTenantConn(pool, "tenant-1", db)
-
-	_, err := pool.Get(context.Background(), "tenant-2", "tenant-2")
-	if err == nil {
-		t.Fatal("expected total limit error, got nil")
+	if _, err := pool.Get(context.Background(), "tenant-1", "tenant-1"); err == nil {
+		t.Fatal("expected an error")
 	}
-	if !errors.Is(err, ErrPoolFull) {
+	before := connector.connectCalls.Load()
+	if _, err := pool.Get(context.Background(), "tenant-1", "tenant-1"); err == nil {
+		t.Fatal("expected an error")
+	}
+	if connector.connectCalls.Load() != before {
+		t.Fatal("the broken handle was tried again")
+	}
+}
+
+func TestPool_HandleThatBreaksWhileItIsEvictedIsNotTriedAgain(t *testing.T) {
+	pool := NewPool(PoolConfig{})
+	defer pool.Close()
+	connector := &testConnector{pingStarted: make(chan struct{}, 1), pingRelease: make(chan struct{}), pingErr: errors.New("gone")}
+	fresh := sql.OpenDB(&testConnector{})
+	withSQLOpen(t, func(string, string) (*sql.DB, error) { return fresh, nil })
+	cacheTenantConn(pool, "tenant-1", sql.OpenDB(connector))
+
+	result, cancel := startGet(pool, "tenant-1", "tenant-1")
+	defer cancel()
+	<-connector.pingStarted
+	pool.evictIdle(time.Now().Add(pool.idleTimeout + time.Minute))
+	close(connector.pingRelease)
+	if got := <-result; got.err != nil || got.db != fresh {
+		t.Fatalf("Get() = %p, %v, want a new handle", got.db, got.err)
+	}
+	if calls := connector.connectCalls.Load(); calls != 1 {
+		t.Fatalf("the broken handle was tried %d times, want once", calls)
+	}
+}
+
+func TestPool_RetiredHandleToAnotherDSNIsNotRevived(t *testing.T) {
+	pool := NewPool(PoolConfig{})
+	defer pool.Close()
+	opened := map[string]*sql.DB{}
+	withSQLOpen(t, func(_, dsn string) (*sql.DB, error) {
+		opened[dsn] = sql.OpenDB(&testConnector{})
+		return opened[dsn], nil
+	})
+
+	for _, dsn := range []string{"old-host", "new-host"} {
+		got, err := pool.Get(context.Background(), "tenant-1", dsn)
+		if err != nil || got != opened[dsn] {
+			t.Fatalf("Get(%s) = %p, %v, want a handle to that host", dsn, got, err)
+		}
+		pool.evictIdle(time.Now().Add(pool.idleTimeout + time.Minute))
+	}
+}
+
+func TestPool_ReturningTenantDoesNotWaitForABusyRetiredHandle(t *testing.T) {
+	pool := NewPool(PoolConfig{MaxOpen: 1, ConnectTimeout: 5 * time.Second})
+	defer pool.Close()
+	fresh := sql.OpenDB(&testConnector{})
+	withSQLOpen(t, func(string, string) (*sql.DB, error) { return fresh, nil })
+	old := sql.OpenDB(&testConnector{})
+	old.SetMaxOpenConns(1)
+	cacheTenantConn(pool, "tenant-1", old)
+	busy, err := old.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("take the only connection: %v", err)
+	}
+	pool.evictIdle(time.Now().Add(pool.idleTimeout + time.Minute))
+
+	started := time.Now()
+	if got, err := pool.Get(context.Background(), "tenant-1", "tenant-1"); err != nil || got != fresh {
+		t.Fatalf("Get() = %p, %v, want a new handle", got, err)
+	}
+	if waited := time.Since(started); waited > time.Second {
+		t.Fatalf("Get() waited %v behind the running query", waited)
+	}
+	if err := busy.PingContext(context.Background()); err != nil {
+		t.Fatalf("the running work lost its connection: %v", err)
+	}
+	_ = busy.Close()
+}
+
+func TestPool_StalledRetiredHandleFailsFastAndEvictsNobody(t *testing.T) {
+	pool := NewPool(PoolConfig{TotalLimit: 1, ConnectTimeout: 50 * time.Millisecond})
+	defer pool.Close()
+	stalled := &testConnector{}
+	withSQLOpen(t, func(string, string) (*sql.DB, error) { return nil, errors.New("unreachable") })
+	cacheTenantConn(pool, "down", sql.OpenDB(stalled))
+	pool.evictIdle(time.Now().Add(pool.idleTimeout + time.Minute))
+	stalled.pingRelease = make(chan struct{})
+	cacheTenantConn(pool, "healthy", sql.OpenDB(&testConnector{}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := pool.Get(ctx, "down", "down"); err == nil {
+		t.Fatal("expected an error")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the lookup waited for the caller's deadline instead of the connect timeout")
+	}
+	if _, ok := pool.Stats()["healthy"]; !ok {
+		t.Fatal("an unreachable tenant pushed out a healthy one")
+	}
+	if pool.opening != 0 {
+		t.Fatalf("opening = %d after a failed attempt", pool.opening)
+	}
+}
+
+func TestPool_RetiredHandlesAreBoundedAndReported(t *testing.T) {
+	pool := NewPool(PoolConfig{TotalLimit: 1})
+	defer pool.Close()
+	withSQLOpen(t, func(string, string) (*sql.DB, error) { return sql.OpenDB(&testConnector{}), nil })
+	closed := map[string]int{}
+	pool.OnClose(func(tenantID string, _ *sql.DB) { closed[tenantID]++ })
+
+	for i := range maxRetiredPerSlot + 1 {
+		if _, err := pool.Get(context.Background(), fmt.Sprint("tenant-", i), "dsn"); err != nil {
+			t.Fatalf("tenant %d: %v", i, err)
+		}
+	}
+	if _, err := pool.Get(context.Background(), "one-too-many", "dsn"); !errors.Is(err, ErrPoolFull) {
 		t.Fatalf("error = %v, want ErrPoolFull", err)
+	}
+	last := fmt.Sprint("tenant-", maxRetiredPerSlot)
+	for _, returning := range []string{"tenant-0", last} {
+		if _, err := pool.Get(context.Background(), returning, "dsn"); err != nil {
+			t.Fatalf("%s was refused although it has a handle: %v", returning, err)
+		}
+	}
+	if pool.opening != 0 || len(pool.retired) != maxRetiredPerSlot {
+		t.Fatalf("opening = %d, retired = %d", pool.opening, len(pool.retired))
+	}
+
+	pool.closeRetired(time.Now().Add(HandleGrace + time.Minute))
+	if len(closed) != maxRetiredPerSlot || closed["tenant-0"] != 1 {
+		t.Fatalf("closed handles = %v, want one for each of %d tenants", closed, maxRetiredPerSlot)
+	}
+	if _, err := pool.Get(context.Background(), "one-too-many", "dsn"); err != nil {
+		t.Fatalf("the pool did not recover: %v", err)
+	}
+}
+
+// Run with -race. Many tenants take turns in a small pool while others hold on to
+// their handles across queries.
+func TestPool_ConcurrentTurnover(t *testing.T) {
+	pool := NewPool(PoolConfig{TotalLimit: 4})
+	defer pool.Close()
+	var owners sync.Map
+	withSQLOpen(t, func(_, dsn string) (*sql.DB, error) {
+		db := sql.OpenDB(&testConnector{})
+		owners.Store(db, dsn)
+		return db, nil
+	})
+
+	var wg sync.WaitGroup
+	for worker := range 16 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 200 {
+				tenantID := fmt.Sprint("tenant-", (worker*7+i)%24)
+				db, err := pool.Get(context.Background(), tenantID, tenantID)
+				if errors.Is(err, ErrPoolFull) {
+					continue
+				}
+				if err != nil {
+					t.Errorf("Get() error = %v", err)
+					return
+				}
+				if owner, _ := owners.Load(db); owner != tenantID {
+					t.Errorf("%s got the database of %v", tenantID, owner)
+					return
+				}
+				if i%10 == 0 {
+					pool.evictIdle(time.Now().Add(pool.idleTimeout + time.Minute))
+				}
+				if err := db.PingContext(context.Background()); err != nil {
+					t.Errorf("held handle failed: %v", err)
+					return
+				}
+				if active := len(pool.Stats()); active > 4 {
+					t.Errorf("%d active handles, limit 4", active)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	pool.mu.RLock()
+	defer pool.mu.RUnlock()
+	for _, conn := range pool.conns {
+		if conn.retired || pool.retired[conn.db] != nil {
+			t.Error("a handle is active and retired at once")
+		}
 	}
 }
 
@@ -629,7 +873,7 @@ func TestPool_LetGoHandleWorksUntilTheGraceEnds(t *testing.T) {
 				t.Fatalf("a retired handle keeps %d idle connections", idle)
 			}
 
-			pool.closeRetired(time.Now().Add(HandleGrace + time.Minute))
+			pool.closeRetired(time.Now().Add(2 * HandleGrace))
 			if err := held.PingContext(context.Background()); err == nil {
 				t.Fatal("the handle was never closed")
 			}

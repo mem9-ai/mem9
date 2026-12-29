@@ -67,6 +67,18 @@ var (
 		},
 	)
 
+	// TenantPoolEvictionsTotal counts handles the pool stopped handing out.
+	// reason labels: idle, full. A steady rate of full means more tenants are
+	// active at once than the limit allows.
+	TenantPoolEvictionsTotal = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "mnemo",
+			Name:      "tenant_pool_evictions_total",
+			Help:      "Tenant database handles retired by the pool, by reason.",
+		},
+		[]string{"reason"},
+	)
+
 	// TenantPoolRejectionsTotal counts lookups refused because the pool was full.
 	TenantPoolRejectionsTotal = promauto.NewCounter(
 		prometheus.CounterOpts{

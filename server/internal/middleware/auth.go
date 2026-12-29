@@ -118,6 +118,10 @@ func (e *authResolutionError) Unwrap() error {
 	return e.err
 }
 
+// maxParallelChainNodes keeps one request to a long chain from taking every open
+// slot of the tenant pool at once.
+const maxParallelChainNodes = 32
+
 func resolveSpaceChainAuthNodes(
 	ctx context.Context,
 	chainID string,
@@ -130,6 +134,7 @@ func resolveSpaceChainAuthNodes(
 	resolved := make([]domain.ChainAuthNode, len(nodes))
 	var totalPoolNanos atomic.Int64
 	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(maxParallelChainNodes)
 
 	for i, node := range nodes {
 		i, node := i, node

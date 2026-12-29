@@ -349,6 +349,7 @@ func main() {
 		WithDisableSessionSave(cfg.DisableSessionSave).
 		WithAssistantFactExtraction(cfg.FactExtractionIncludeAssistant).
 		WithRecallRequestBudget(cfg.RecallRequestTimeout, cfg.RecallResponseReserve)
+	tenantPool.OnClose(srv.ForgetTenantDB)
 	router := srv.Router(tenantMW, rateMW, apiKeyMW, middleware.CORS(cfg.CORSAllowedOrigins))
 
 	httpSrv := &http.Server{

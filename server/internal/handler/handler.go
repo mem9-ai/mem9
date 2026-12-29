@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -171,6 +172,13 @@ type resolvedSvc struct {
 }
 
 type tenantSvcKey string
+
+// ForgetTenantDB drops the services cached for a closed tenant database handle.
+// Without it they would keep the handle in memory for good.
+func (s *Server) ForgetTenantDB(tenantID string, db *sql.DB) {
+	s.svcCache.Delete(tenantSvcKey(fmt.Sprintf("db-%p", db)))
+	s.svcCache.Delete(tenantSvcKey(fmt.Sprintf("%s-%p", tenantID, db)))
+}
 
 // resolveServices returns the correct services for a request.
 func (s *Server) resolveServices(auth *domain.AuthInfo) resolvedSvc {

@@ -373,7 +373,7 @@ Spaces appear as fingerprints, never as keys, in the same format as `tenant` in 
 | `MNEMO_TENANT_POOL_MAX_OPEN` | No | `10` | Max open connections per tenant database handle |
 | `MNEMO_TENANT_POOL_CONNECT_TIMEOUT` | No | `3s` | Timeout for tenant pool cold-connect ping/open attempts |
 | `MNEMO_TENANT_POOL_IDLE_TIMEOUT` | No | `10m` | Idle timeout for tenant database handles |
-| `MNEMO_TENANT_POOL_TOTAL_LIMIT` | No | `200` | Total tenant database handles allowed across the process |
+| `MNEMO_TENANT_POOL_TOTAL_LIMIT` | No | `200` | Tenant database handles kept ready across the process. When it is reached, the least recently used one makes room |
 | `MNEMO_CLUSTER_BLACKLIST` | No | — | Comma-separated TiDB cluster IDs whose spend-limit errors should be translated to HTTP 429 instead of 503 |
 
 #### Auto Spend Limit
