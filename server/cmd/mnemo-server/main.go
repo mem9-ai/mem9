@@ -45,6 +45,13 @@ func main() {
 		logger.Error("failed to load config", "err", err)
 		os.Exit(1)
 	}
+	if err := cfg.CheckSecretStorage(); err != nil {
+		logger.Error("insecure secret storage configuration", "err", err)
+		os.Exit(1)
+	}
+	if cfg.WritesPlaintextSecrets() {
+		logger.Warn("MNEMO_ALLOW_PLAINTEXT_SECRETS is set; new control-plane secrets, including tenant database passwords, are stored in plaintext")
+	}
 
 	db, err := repository.NewDB(cfg.DBBackend, cfg.DSN)
 	if err != nil {

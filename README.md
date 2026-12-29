@@ -30,8 +30,12 @@
 
      ```bash
      cd server
+     export MNEMO_SPACE_CREDENTIAL_KEYRING_FILE="/secure/path/keyring.json"
+     export MNEMO_ENCRYPT_WRITE_FORMAT=enc_v1
      MNEMO_DSN="user:pass@tcp(host:4000)/mnemos?parseTime=true" go run ./cmd/mnemo-server
      ```
+
+     Create the keyring first, as described in [Create A Keyring](#create-a-keyring).
 
      See [Self-Hosting](#self-hosting) for backend-specific setup details, and [API Reference](#api-reference) for provisioning.
 
@@ -181,7 +185,42 @@ Before first start, apply the control-plane schema that matches your backend: `s
 
 mem9 server supports multiple storage backends. Set `MNEMO_DB_BACKEND` to `tidb`, `postgres`, or `db9`, point `MNEMO_DSN` at that backend, and the rest of the runtime contract stays the same for your agents. TiDB supports three tenant flows: TiDB Zero auto-provisioning is enabled by default on `tidb`; TiDB Cloud Pool auto-provisioning uses `MNEMO_TIDB_ZERO_ENABLED=false` with `MNEMO_TIDBCLOUD_API_KEY` and `MNEMO_TIDBCLOUD_API_SECRET`; manual bootstrap uses pre-existing tenants mode. `postgres` and `db9` use the advanced manual-bootstrap path, which requires an active tenant row in the control-plane DB plus a live tenant database and schema behind it. In `v1alpha2`, `X-API-Key` resolves tenants by ID lookup.
 
+### Create A Keyring
+
+The server needs a keyring file to start. It holds the keys that protect Space credentials and control-plane secrets such as tenant database passwords. Generate one per environment:
+
+```bash
+(umask 077; set -C; python3 - > keyring.json <<'PY'
+import base64, json, secrets
+key = lambda: base64.b64encode(secrets.token_bytes(32)).decode()
+fields = {
+    "tenants.db_password": "db-k1",
+    "tenants.claim_url": "cu-k1",
+    "webhook_endpoints.secret_ciphertext": "wh-k1",
+    "runtime_usage_outbox.api_key_subject": "ob-k1",
+}
+print(json.dumps({
+    "hash_version": "v1",
+    "hmac_keys": {"v1": key()},
+    "encryption_kid": "space-k1",
+    "encryption_keys": {kid: key() for kid in ["space-k1", *fields.values()]},
+    "secret_field_kids": fields,
+}, indent=2))
+PY
+)
+export MNEMO_SPACE_CREDENTIAL_KEYRING_FILE="$PWD/keyring.json"
+export MNEMO_ENCRYPT_WRITE_FORMAT=enc_v1
+```
+
+The command does not overwrite an existing `keyring.json`. Values encrypted with lost keys cannot be recovered, so back the file up in a secret manager, separately from the database, and never commit it.
+
+The server refuses to start when it would store these secrets in plaintext, in every environment. To accept plaintext storage anyway, for example on a throwaway local database, set `MNEMO_ALLOW_PLAINTEXT_SECRETS=true`; the keyring file is still required.
+
+**Upgrading a deployment that uses the old plaintext default:** add the field keys to your existing keyring as shown in [Secret Field Keyring Slots](#secret-field-keyring-slots), make sure every running instance already reads `enc_v1`, then set `MNEMO_ENCRYPT_WRITE_FORMAT=enc_v1`. Existing plaintext values stay readable until you [backfill](#backfilling-protected-secrets) them. If you are not ready to switch, set `MNEMO_ALLOW_PLAINTEXT_SECRETS=true` before upgrading. Do not change `MNEMO_ENCRYPT_TYPE`.
+
 ### Build & Run
+
+The commands below expect the two variables exported above.
 
 ```bash
 make build
@@ -203,12 +242,16 @@ For PostgreSQL or db9 deployments, export `MNEMO_DB_BACKEND=postgres` or `MNEMO_
 
 ```bash
 make docker REGISTRY=local COMMIT=dev
-docker run -e MNEMO_DSN="..." -e MNEMO_DB_BACKEND="tidb" -p 8080:8080 local/mnemo-server:dev
+docker run -e MNEMO_DSN="..." -e MNEMO_DB_BACKEND="tidb" \
+  -e MNEMO_ENCRYPT_WRITE_FORMAT=enc_v1 \
+  -e MNEMO_SPACE_CREDENTIAL_KEYRING_FILE=/etc/mem9/keyring.json \
+  -v "$PWD/keyring.json:/etc/mem9/keyring.json:ro" \
+  -p 8080:8080 local/mnemo-server:dev
 ```
 
 ### Environment Variables
 
-Minimal runtime config is `MNEMO_DSN`. Everything else is optional or only applies to specific deployment modes.
+Minimal runtime config is `MNEMO_DSN`, `MNEMO_SPACE_CREDENTIAL_KEYRING_FILE` and `MNEMO_ENCRYPT_WRITE_FORMAT=enc_v1`. Everything else is optional or only applies to specific deployment modes.
 
 #### Core Server
 
@@ -414,7 +457,8 @@ Reservation retries require one of these exact responses with `details.retryable
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `MNEMO_ENCRYPT_TYPE` | No | `plain` | Encryption type for tenant DB passwords: `plain`, `md5`, or `kms`. One-time deployment decision. |
+| `MNEMO_ENCRYPT_TYPE` | No | `plain` | Encryption type for tenant DB passwords: `plain`, `md5`, or `kms`. One-time deployment decision. `plain` with `MNEMO_ENCRYPT_WRITE_FORMAT=legacy` stores secrets in plaintext, so the server refuses to start with that combination unless `MNEMO_ALLOW_PLAINTEXT_SECRETS=true` |
+| `MNEMO_ALLOW_PLAINTEXT_SECRETS` | No | `false` | Start even though new control-plane secrets would be stored in plaintext, and log a warning. An unreadable value stops the start. Has no effect when secrets are encrypted |
 | `MNEMO_ENCRYPT_WRITE_FORMAT` | No | `legacy` | Write format for control-plane secrets: `legacy` preserves current `MNEMO_ENCRYPT_TYPE` behavior; `enc_v1` encrypts new values with the keyring mounted at `MNEMO_SPACE_CREDENTIAL_KEYRING_FILE` and requires `secret_field_kids` to map every protected field to one distinct non-Space encryption key. Existing values remain readable in either mode, and switching back to `legacy` after enabling `enc_v1` is safe for reads because readers understand both formats. Enable `enc_v1` only after every instance runs a version that reads it; once `enc_v1` values exist, do not roll back to a binary that predates this setting. |
 | `MNEMO_ENCRYPT_KEY` | No | — | Encryption key for `md5` or KMS key ID for `kms`. Required when `MNEMO_ENCRYPT_TYPE` is not `plain` |
 | `MNEMO_DEBUG_LLM` | No | `false` | Log raw LLM responses for debugging parse errors. Use only in dev/test because responses may contain user data |

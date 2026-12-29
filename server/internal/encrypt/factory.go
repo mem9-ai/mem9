@@ -17,6 +17,16 @@ const (
 	TypeKMS Type = "kms"
 )
 
+// IsPlain reports whether New returns an encryptor that stores values as-is.
+func (t Type) IsPlain() bool {
+	switch strings.ToLower(string(t)) {
+	case string(TypePlain), "", "none":
+		return true
+	default:
+		return false
+	}
+}
+
 // Config holds configuration for creating an Encryptor.
 type Config struct {
 	// Type specifies the encryption type: "plain", "md5", or "kms".
@@ -34,9 +44,10 @@ type Config struct {
 //   - "md5": AES-GCM encryption with MD5-derived key.
 //   - "kms": AWS KMS encryption (requires AWS credentials).
 func New(cfg Config) (Encryptor, error) {
-	switch strings.ToLower(string(cfg.Type)) {
-	case string(TypePlain), "", "none":
+	if cfg.Type.IsPlain() {
 		return NewPlainEncryptor(), nil
+	}
+	switch strings.ToLower(string(cfg.Type)) {
 	case string(TypeMD5):
 		if cfg.Key == "" {
 			return nil, fmt.Errorf("md5 encryptor requires a key")
