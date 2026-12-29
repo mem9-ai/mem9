@@ -46,6 +46,36 @@ var (
 		[]string{"scope"},
 	)
 
+	// TenantPoolHandles is the number of tenant database handles, updated every
+	// minute. state labels: active counts toward the limit; retired handles are no
+	// longer handed out and only wait for running work before they close.
+	TenantPoolHandles = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "mnemo",
+			Name:      "tenant_pool_handles",
+			Help:      "Tenant database handles held by the process, by state.",
+		},
+		[]string{"state"},
+	)
+
+	// TenantPoolLimit is the configured limit of active handles.
+	TenantPoolLimit = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "mnemo",
+			Name:      "tenant_pool_limit",
+			Help:      "Configured limit of active tenant database handles.",
+		},
+	)
+
+	// TenantPoolRejectionsTotal counts lookups refused because the pool was full.
+	TenantPoolRejectionsTotal = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "mnemo",
+			Name:      "tenant_pool_rejections_total",
+			Help:      "Tenant database lookups refused because the pool was full.",
+		},
+	)
+
 	// ProvisionStepDuration observes the duration of each step in the provision flow.
 	// step labels: tidb_zero_create_instance, create_tenant_record,
 	//              init_schema_create_table, init_schema_vector_index,

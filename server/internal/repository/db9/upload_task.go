@@ -35,7 +35,7 @@ func clampFetchPendingLimit(limit int) int {
 }
 
 func buildFetchPendingQuery(limit int) string {
-	return fmt.Sprintf(`SELECT %s FROM upload_tasks WHERE status = 'pending' ORDER BY created_at LIMIT %d FOR UPDATE SKIP LOCKED`, uploadTaskColumns, clampFetchPendingLimit(limit))
+	return fmt.Sprintf(`SELECT %s FROM upload_tasks WHERE status = 'pending' ORDER BY updated_at, created_at LIMIT %d FOR UPDATE SKIP LOCKED`, uploadTaskColumns, clampFetchPendingLimit(limit))
 }
 
 func (r *UploadTaskRepoImpl) Create(ctx context.Context, task *domain.UploadTask) error {

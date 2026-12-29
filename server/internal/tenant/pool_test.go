@@ -309,8 +309,8 @@ func TestPool_TotalLimit(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected total limit error, got nil")
 	}
-	if !strings.Contains(err.Error(), "total limit 1 reached") {
-		t.Fatalf("unexpected error: %v", err)
+	if !errors.Is(err, ErrPoolFull) {
+		t.Fatalf("error = %v, want ErrPoolFull", err)
 	}
 }
 
@@ -475,7 +475,7 @@ func TestPool_Get_InFlightOpenCountsTowardTotalLimit(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected total limit error, got nil")
 	}
-	if !strings.Contains(err.Error(), "total limit 1 reached") {
+	if !errors.Is(err, ErrPoolFull) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if openCalls.Load() != 1 {
@@ -572,5 +572,81 @@ func TestPool_Get_EmbeddingSchemaCheckRunsOnlyOnFirstOpen(t *testing.T) {
 	}
 	if connector.queryCalls.Load() != 1 {
 		t.Fatalf("schema query calls = %d, want 1", connector.queryCalls.Load())
+	}
+}
+
+func TestPool_Get_CanceledCallerLeavesSharedHandleOpen(t *testing.T) {
+	pool := NewPool(PoolConfig{})
+	defer pool.Close()
+
+	connector := &testConnector{pingStarted: make(chan struct{}, 1), pingRelease: make(chan struct{})}
+	db := sql.OpenDB(connector)
+	cacheTenantConn(pool, "tenant-1", db)
+
+	result, cancel := startGet(pool, "tenant-1", "tenant-1")
+	<-connector.pingStarted
+	cancel()
+	if got := <-result; !errors.Is(got.err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", got.err)
+	}
+
+	close(connector.pingRelease)
+	if err := db.PingContext(context.Background()); err != nil {
+		t.Fatalf("another holder can no longer use the handle: %v", err)
+	}
+	if got, err := pool.Get(context.Background(), "tenant-1", "tenant-1"); err != nil || got != db {
+		t.Fatalf("Get() = %p, %v, want the same cached handle", got, err)
+	}
+}
+
+func TestPool_LetGoHandleWorksUntilTheGraceEnds(t *testing.T) {
+	for name, letGo := range map[string]func(*TenantPool){
+		"idle":    func(p *TenantPool) { p.evictIdle(time.Now().Add(p.idleTimeout + time.Minute)) },
+		"removed": func(p *TenantPool) { p.Remove("tenant-1") },
+		"replaced": func(p *TenantPool) {
+			p.removeIfMatch("tenant-1", p.conns["tenant-1"])
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pool := NewPool(PoolConfig{TotalLimit: 1})
+			defer pool.Close()
+			cacheTenantConn(pool, "tenant-1", sql.OpenDB(&testConnector{}))
+			// A long import looks its handle up once and pauses between queries.
+			held, err := pool.Get(context.Background(), "tenant-1", "tenant-1")
+			if err != nil {
+				t.Fatalf("Get() error = %v", err)
+			}
+
+			letGo(pool)
+			if len(pool.Stats()) != 0 {
+				t.Fatal("the pool still hands the handle out")
+			}
+			pool.closeRetired(time.Now().Add(HandleGrace - time.Minute))
+			if err := held.PingContext(context.Background()); err != nil {
+				t.Fatalf("handle closed under running work: %v", err)
+			}
+			if idle := held.Stats().Idle; idle != 0 {
+				t.Fatalf("a retired handle keeps %d idle connections", idle)
+			}
+
+			pool.closeRetired(time.Now().Add(HandleGrace + time.Minute))
+			if err := held.PingContext(context.Background()); err == nil {
+				t.Fatal("the handle was never closed")
+			}
+			if len(pool.retired) != 0 {
+				t.Fatalf("%d handles are still retired", len(pool.retired))
+			}
+		})
+	}
+}
+
+func TestPool_CloseClosesRetiredHandles(t *testing.T) {
+	pool := NewPool(PoolConfig{})
+	db := sql.OpenDB(&testConnector{})
+	cacheTenantConn(pool, "tenant-1", db)
+	pool.Remove("tenant-1")
+	pool.Close()
+	if err := db.PingContext(context.Background()); err == nil {
+		t.Fatal("a retired handle outlived the pool")
 	}
 }

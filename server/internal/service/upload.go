@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -26,6 +27,9 @@ import (
 
 const uploadChunkSize = 50
 const uploadMemoryBatchSize = 100
+
+// defaultTaskTimeout must stay below tenant.HandleGrace, or the tenant database can
+// close underneath a running import.
 const defaultTaskTimeout = 30 * time.Minute
 
 // SessionFile is the expected JSON format for session file uploads.
@@ -242,6 +246,10 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 	tenantInfo.DBPassword = decryptedPassword
 
 	db, err := w.pool.Get(taskCtx, tenantInfo.ID, tenantInfo.DSNForBackend(w.pool.Backend()))
+	if errors.Is(err, tenant.ErrPoolFull) {
+		// Other tenants hold every slot. The file is fine, so keep it and try later.
+		return w.requeueTask(ctx, task, fmt.Errorf("get tenant db: %w", err), logger)
+	}
 	if err != nil {
 		return w.failTask(ctx, task, fmt.Errorf("get tenant db: %w", err), logger)
 	}

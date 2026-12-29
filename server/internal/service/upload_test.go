@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/qiffang/mnemos/server/internal/domain"
+	"github.com/qiffang/mnemos/server/internal/encrypt"
+	"github.com/qiffang/mnemos/server/internal/tenant"
 )
 
 func TestChunkMessages(t *testing.T) {
@@ -547,6 +551,34 @@ func TestUploadWorkerRequeueTaskKeepsPending(t *testing.T) {
 	}
 	if repo.errorMsg != "" {
 		t.Fatalf("error message = %q, want empty", repo.errorMsg)
+	}
+}
+
+type uploadTenantRepo struct{ mockTenantRepo }
+
+func (*uploadTenantRepo) GetByID(_ context.Context, id string) (*domain.Tenant, error) {
+	return &domain.Tenant{ID: id, Status: domain.TenantActive}, nil
+}
+
+func TestUploadWorkerKeepsTheFileWhenTheTenantPoolIsFull(t *testing.T) {
+	pool := tenant.NewPool(tenant.PoolConfig{TotalLimit: -1})
+	defer pool.Close()
+	path := filepath.Join(t.TempDir(), "upload.json")
+	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+		t.Fatalf("write upload: %v", err)
+	}
+	repo := &uploadTaskStatusRepo{}
+	worker := &UploadWorker{tasks: repo, tenants: &uploadTenantRepo{}, pool: pool, encryptor: encrypt.NewPlainEncryptor()}
+
+	err := worker.processTask(context.Background(), domain.UploadTask{TaskID: "task-a", TenantID: "tenant-a", FilePath: path})
+	if !errors.Is(err, tenant.ErrPoolFull) {
+		t.Fatalf("processTask() error = %v, want ErrPoolFull", err)
+	}
+	if repo.status != domain.TaskPending {
+		t.Fatalf("status = %q, want pending", repo.status)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the uploaded file is gone: %v", err)
 	}
 }
 
