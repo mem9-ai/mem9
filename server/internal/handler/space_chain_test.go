@@ -8,12 +8,14 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/qiffang/mnemos/server/internal/domain"
+	"github.com/qiffang/mnemos/server/internal/logsafe"
 	"github.com/qiffang/mnemos/server/internal/service"
 )
 
@@ -500,6 +502,103 @@ func TestReplaceSpaceChainNodesAcceptsTenantIDButDoesNotEchoIt(t *testing.T) {
 	if nodes[1].(map[string]any)["routing_policy_prompt"] != "team facts" {
 		t.Fatalf("node 1 routing_policy_prompt = %v, want team facts", nodes[1].(map[string]any)["routing_policy_prompt"])
 	}
+}
+
+func TestReplaceSpaceChainNodesWritesAuditRecord(t *testing.T) {
+	const newKey = "space-key-secret-cccccccccccc"
+	a, b, c := logsafe.TenantID(chainReadSpaceKeyA), logsafe.TenantID(chainReadSpaceKeyB), logsafe.TenantID(newKey)
+	swap := `{"nodes":[{"tenant_id":"` + chainReadSpaceKeyB + `"},{"tenant_id":"` + newKey + `"}],"updated_by_user_id":"user-1"}`
+	for name, tc := range map[string]struct {
+		apiKey     string
+		body       string
+		replaceErr error
+		reReadErr  error
+		status     int
+		want       map[string]any // nil when no record is expected
+	}{
+		"swap": {chainReadMgmtKey, swap, nil, nil, http.StatusOK, map[string]any{
+			"level": "INFO", "outcome": "succeeded", "tenants": []any{b, c}, "added": []any{c}, "removed": []any{a}, "updated_by_user_id": "user-1"}},
+		"clear without a user": {chainReadMgmtKey, `{"nodes":[]}`, nil, nil, http.StatusOK, map[string]any{
+			"level": "INFO", "outcome": "succeeded", "tenants": []any{}, "added": []any{}, "removed": []any{a, b}, "updated_by_user_id": ""}},
+		"write fails": {chainReadMgmtKey, swap, errors.New("duplicate entry " + newKey), nil, http.StatusInternalServerError, map[string]any{
+			"level": "WARN", "outcome": "failed", "tenants": []any{b, c}, "added": []any{c}, "removed": []any{a}, "updated_by_user_id": "user-1", "err": "duplicate entry [REDACTED]"}},
+		"stored but not read back": {chainReadMgmtKey, swap, nil, errors.New("read failed"), http.StatusInternalServerError, map[string]any{
+			"level": "WARN", "outcome": "succeeded", "tenants": []any{b, c}, "added": []any{c}, "removed": []any{a}, "updated_by_user_id": "user-1", "err": "read failed"}},
+		"refused node": {chainReadMgmtKey, `{"nodes":[{"tenant_id":"` + newKey + `"},{"tenant_id":""}],"updated_by_user_id":"user-1"}`, nil, nil, http.StatusBadRequest, map[string]any{
+			"level": "WARN", "outcome": "failed", "tenants": []any{}, "added": []any{}, "removed": []any{}, "updated_by_user_id": "user-1"}},
+		"malformed body": {chainReadMgmtKey, "{", nil, nil, http.StatusBadRequest, map[string]any{
+			"level": "WARN", "outcome": "failed", "tenants": []any{}, "updated_by_user_id": ""}},
+		"oversized user ID": {chainReadMgmtKey, `{"nodes":[],"updated_by_user_id":"` + strings.Repeat("u", maxReportedUserIDBytes+1) + `"}`, nil, nil, http.StatusBadRequest, map[string]any{
+			"level": "WARN", "outcome": "failed", "removed": []any{}, "updated_by_user_id": ""}},
+		"memory key": {chainReadMemoryKey, swap, nil, nil, http.StatusUnauthorized, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			repo := &auditChainRepo{chainReadRepo: chainReadRepo{chain: newChainReadFixture()}, replaceErr: tc.replaceErr, reReadErr: tc.reReadErr}
+			pass := func(next http.Handler) http.Handler { return next }
+			router := NewServer(nil, nil, "", nil, nil, "", false, service.ModeSmart, "", slog.New(slog.NewJSONHandler(&logs, nil))).
+				WithSpaceChainService(service.NewSpaceChainService(repo), 0.8).
+				Router(pass, pass, pass, pass)
+			req := httptest.NewRequest(http.MethodPut, "/v1alpha2/space-chains/"+chainReadID+"/nodes", strings.NewReader(tc.body))
+			req.Header.Set("X-API-Key", tc.apiKey)
+			rr := httptest.NewRecorder()
+			router.ServeHTTP(rr, req)
+			if rr.Code != tc.status {
+				t.Fatalf("status = %d, want %d: %s", rr.Code, tc.status, rr.Body.String())
+			}
+
+			var records []map[string]any
+			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+				record := decodeJSONObject(t, []byte(line))
+				if record["msg"] != "space chain node replacement" {
+					continue
+				}
+				assertNoSecrets(t, "audit record", line)
+				if strings.Contains(line, newKey) {
+					t.Fatal("audit record holds a Space key")
+				}
+				records = append(records, record)
+			}
+			if tc.want == nil {
+				if len(records) != 0 {
+					t.Fatalf("records = %v, want none", records)
+				}
+				return
+			}
+			if len(records) != 1 {
+				t.Fatalf("got %d records, want 1", len(records))
+			}
+			tc.want["chain_id"] = chainReadID
+			for field, want := range tc.want {
+				if !reflect.DeepEqual(records[0][field], want) {
+					t.Errorf("%s = %v, want %v", field, records[0][field], want)
+				}
+			}
+		})
+	}
+}
+
+// auditChainRepo can fail the node write, or the read that follows it.
+type auditChainRepo struct {
+	chainReadRepo
+	replaceErr error
+	reReadErr  error
+	replaced   bool
+}
+
+func (r *auditChainRepo) ReplaceNodes(ctx context.Context, chainID string, nodes []domain.SpaceChainNode) error {
+	if r.replaceErr != nil {
+		return r.replaceErr
+	}
+	r.replaced = true
+	return r.chainReadRepo.ReplaceNodes(ctx, chainID, nodes)
+}
+
+func (r *auditChainRepo) ListNodes(ctx context.Context, chainID string) ([]domain.SpaceChainNode, error) {
+	if r.replaced && r.reReadErr != nil {
+		return nil, r.reReadErr
+	}
+	return r.chainReadRepo.ListNodes(ctx, chainID)
 }
 
 func TestUpdateSpaceChainNodeRoutingPolicyResponseOmitsSpaceKey(t *testing.T) {

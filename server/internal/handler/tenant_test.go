@@ -372,7 +372,7 @@ func TestRevokeSpaceAuditsFailedAttempts(t *testing.T) {
 		"no body":          {"", http.StatusInternalServerError, ""},
 		"user":             {`{"revoked_by_user_id":"user-1"}`, http.StatusInternalServerError, "user-1"},
 		"malformed body":   {"{", http.StatusBadRequest, ""},
-		"oversized userID": {`{"revoked_by_user_id":"` + strings.Repeat("u", maxRevokedByUserIDBytes+1) + `"}`, http.StatusBadRequest, ""},
+		"oversized userID": {`{"revoked_by_user_id":"` + strings.Repeat("u", maxReportedUserIDBytes+1) + `"}`, http.StatusBadRequest, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var logs bytes.Buffer

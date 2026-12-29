@@ -22,7 +22,8 @@ var allowedUTMKeys = map[string]struct{}{
 	"utm_content":  {},
 }
 
-const maxRevokedByUserIDBytes = 255
+// maxReportedUserIDBytes bounds the caller-reported user IDs in audit records.
+const maxReportedUserIDBytes = 255
 
 type revokeSpaceKeyRequest struct {
 	RevokedByUserID string `json:"revoked_by_user_id,omitempty"`
@@ -65,7 +66,7 @@ func (s *Server) revokeSpace(r *http.Request, req *revokeSpaceKeyRequest) (strin
 	if err := decodeOptional(r, req); err != nil {
 		return "", err
 	}
-	if len(req.RevokedByUserID) > maxRevokedByUserIDBytes {
+	if len(req.RevokedByUserID) > maxReportedUserIDBytes {
 		req.RevokedByUserID = ""
 		return "", &domain.ValidationError{Field: "revoked_by_user_id", Message: "too long"}
 	}

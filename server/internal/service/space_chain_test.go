@@ -98,7 +98,7 @@ func TestSpaceChainReplaceNodesUsesZeroBasedPositions(t *testing.T) {
 	repo := &fakeSpaceChainRepo{}
 	svc := NewSpaceChainService(repo)
 
-	nodes, err := svc.ReplaceNodes(context.Background(), "chain-1", ReplaceSpaceChainNodesRequest{
+	nodes, _, err := svc.ReplaceNodes(context.Background(), "chain-1", ReplaceSpaceChainNodesRequest{
 		Nodes: []SpaceChainNodeInput{
 			{TenantID: "space-1", ExternalSpaceID: "console-space-1"},
 			{TenantID: "space-2", ExternalSpaceID: "console-space-2"},
@@ -119,7 +119,7 @@ func TestSpaceChainReplaceNodesRejectsDuplicates(t *testing.T) {
 	repo := &fakeSpaceChainRepo{}
 	svc := NewSpaceChainService(repo)
 
-	_, err := svc.ReplaceNodes(context.Background(), "chain-1", ReplaceSpaceChainNodesRequest{
+	_, _, err := svc.ReplaceNodes(context.Background(), "chain-1", ReplaceSpaceChainNodesRequest{
 		Nodes: []SpaceChainNodeInput{
 			{TenantID: "space-1", ExternalSpaceID: "console-space-1"},
 			{TenantID: "space-1", ExternalSpaceID: "console-space-2"},
@@ -130,7 +130,7 @@ func TestSpaceChainReplaceNodesRejectsDuplicates(t *testing.T) {
 		t.Fatalf("expected duplicate tenant validation error, got %T: %v", err, err)
 	}
 
-	_, err = svc.ReplaceNodes(context.Background(), "chain-1", ReplaceSpaceChainNodesRequest{
+	_, _, err = svc.ReplaceNodes(context.Background(), "chain-1", ReplaceSpaceChainNodesRequest{
 		Nodes: []SpaceChainNodeInput{
 			{TenantID: "space-1", ExternalSpaceID: "console-space-1"},
 			{TenantID: "space-2", ExternalSpaceID: "console-space-1"},
@@ -145,7 +145,7 @@ func TestSpaceChainReplaceNodesRejectsChainKeyNode(t *testing.T) {
 	repo := &fakeSpaceChainRepo{}
 	svc := NewSpaceChainService(repo)
 
-	_, err := svc.ReplaceNodes(context.Background(), "chain-1", ReplaceSpaceChainNodesRequest{
+	_, _, err := svc.ReplaceNodes(context.Background(), "chain-1", ReplaceSpaceChainNodesRequest{
 		Nodes: []SpaceChainNodeInput{{TenantID: "chain_abc"}},
 	})
 	var validation *domain.ValidationError
@@ -171,7 +171,7 @@ func TestSpaceChainReplaceNodesPreservesRoutingPolicyForSameSpace(t *testing.T) 
 	}
 	svc := NewSpaceChainService(repo)
 
-	nodes, err := svc.ReplaceNodes(context.Background(), "chain-1", ReplaceSpaceChainNodesRequest{
+	nodes, _, err := svc.ReplaceNodes(context.Background(), "chain-1", ReplaceSpaceChainNodesRequest{
 		Nodes: []SpaceChainNodeInput{
 			{TenantID: "tenant-0", ExternalSpaceID: "space-0"},
 			{TenantID: "tenant-1", ExternalSpaceID: "space-1"},
