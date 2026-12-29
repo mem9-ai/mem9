@@ -123,33 +123,34 @@ LEFT JOIN space_keys k ON k.tenant_id = t.id WHERE t.id = ? AND k.id IS NULL`), 
 // Revoke soft-deletes the one tenant behind a Space key. Keep its original
 // mapping for retries of accepted work. Both mapped and legacy lookups still
 // resolve after deletion, so a lost response can safely be retried.
-func (s *Store) Revoke(ctx context.Context, key string) error {
+// It returns the tenant ID whenever the key resolved, even if revocation failed.
+func (s *Store) Revoke(ctx context.Context, key string) (string, error) {
 	mapping, err := s.Lookup(ctx, key)
 	if err != nil {
-		return err
+		return "", err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return errors.New("begin space revocation failed")
+		return mapping.TenantID, errors.New("begin space revocation failed")
 	}
 	defer tx.Rollback()
 
 	// Serialize with node replacement, including a retry after a lost response.
 	var deleted bool
 	if err := tx.QueryRowContext(ctx, s.query("SELECT deleted_at IS NOT NULL FROM tenants WHERE id = ? FOR UPDATE"), mapping.TenantID).Scan(&deleted); err != nil {
-		return errors.New("could not confirm space identity")
+		return mapping.TenantID, errors.New("could not confirm space identity")
 	}
 	if !deleted {
 		if _, err := tx.ExecContext(ctx, s.query(`UPDATE tenants
 SET status = 'deleted', deleted_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
 WHERE id = ?`), mapping.TenantID); err != nil {
-			return errors.New("space revocation failed")
+			return mapping.TenantID, errors.New("space revocation failed")
 		}
 	}
 	if _, err := tx.ExecContext(ctx, s.query("DELETE FROM space_chain_nodes WHERE tenant_id = ?"), mapping.TenantID); err != nil {
-		return errors.New("detach revoked space failed")
+		return mapping.TenantID, errors.New("detach revoked space failed")
 	}
-	return tx.Commit()
+	return mapping.TenantID, tx.Commit()
 }
 
 // CreateTenant registers the tenant and its client key in one transaction.

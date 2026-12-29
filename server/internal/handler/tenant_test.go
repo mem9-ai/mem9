@@ -340,11 +340,13 @@ func TestNormalizeUTMParams_WithoutUTMReturnsNil(t *testing.T) {
 
 func TestRevokeSpaceRequiresDedicatedServiceCredential(t *testing.T) {
 	for _, secret := range []string{"", "synthetic-revoke"} {
-		s := (&Server{}).WithSpaceChainCreateGate(true, "synthetic-chain").WithSpaceRevokeSecret(secret)
+		var logs bytes.Buffer
+		s := (&Server{logger: slog.New(slog.NewJSONHandler(&logs, nil))}).WithSpaceChainCreateGate(true, "synthetic-chain").WithSpaceRevokeSecret(secret)
 		for _, auth := range []string{"", "Bearer ", "Bearer synthetic-chain", "Bearer wrong", "Bearer synthetic-revoke"} {
 			r := httptest.NewRequest(http.MethodPost, "/internal/v1/spaces/revoke", nil)
 			r.Header.Set("Authorization", auth)
 			w := httptest.NewRecorder()
+			logs.Reset()
 			s.revokeSpaceKey(w, r)
 			want := http.StatusUnauthorized
 			if secret != "" && auth == "Bearer "+secret {
@@ -353,6 +355,55 @@ func TestRevokeSpaceRequiresDedicatedServiceCredential(t *testing.T) {
 			if w.Code != want || strings.Contains(w.Body.String(), "synthetic") {
 				t.Fatalf("unexpected response %d, want %d", w.Code, want)
 			}
+			if audited := strings.Contains(logs.String(), "space revocation"); audited != (want == http.StatusBadRequest) {
+				t.Fatalf("audit record written = %v for status %d", audited, w.Code)
+			}
 		}
+	}
+}
+
+func TestRevokeSpaceAuditsFailedAttempts(t *testing.T) {
+	const key = "synthetic-space-key"
+	for name, tc := range map[string]struct {
+		body   string
+		status int
+		userID string
+	}{
+		"no body":          {"", http.StatusInternalServerError, ""},
+		"user":             {`{"revoked_by_user_id":"user-1"}`, http.StatusInternalServerError, "user-1"},
+		"malformed body":   {"{", http.StatusBadRequest, ""},
+		"oversized userID": {`{"revoked_by_user_id":"` + strings.Repeat("u", maxRevokedByUserIDBytes+1) + `"}`, http.StatusBadRequest, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := slog.New(reqid.NewHandler(slog.NewJSONHandler(&logs, nil)))
+			// Without a credential store, an accepted request fails in the service.
+			svc := service.NewTenantService(&handlerTenantRepo{}, nil, nil, logger, "", 0, 0, false, encrypt.NewPlainEncryptor())
+			s := (&Server{tenant: svc, logger: logger}).WithSpaceRevokeSecret("synthetic-revoke")
+			r := httptest.NewRequest(http.MethodPost, "/internal/v1/spaces/revoke", strings.NewReader(tc.body))
+			r.Header.Set("Authorization", "Bearer synthetic-revoke")
+			r.Header.Set("X-API-Key", key)
+			w := httptest.NewRecorder()
+			s.revokeSpaceKey(w, r.WithContext(reqid.NewContext(r.Context(), "req-1")))
+			if w.Code != tc.status {
+				t.Fatalf("status = %d, want %d", w.Code, tc.status)
+			}
+			if strings.Contains(logs.String(), key) || strings.Contains(logs.String(), "synthetic-revoke") {
+				t.Fatal("a credential reached the logs")
+			}
+			var record map[string]any
+			line, _, _ := strings.Cut(logs.String(), "\n")
+			if err := json.Unmarshal([]byte(line), &record); err != nil {
+				t.Fatal(err)
+			}
+			for field, want := range map[string]any{
+				"msg": "space revocation", "level": "WARN", "outcome": "failed",
+				"revoked_by_user_id": tc.userID, "request_id": "req-1",
+			} {
+				if record[field] != want {
+					t.Errorf("%s = %v, want %v", field, record[field], want)
+				}
+			}
+		})
 	}
 }

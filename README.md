@@ -362,9 +362,11 @@ To pause independent provisioning, return to `references` on the upgraded binary
 
 #### Service-only Space revocation
 
-Configure a dedicated high-entropy `MNEMO_SPACE_REVOKE_SECRET` on every replica before enabling revocation in a trusted control plane. Keep `POST /internal/v1/spaces/revoke` on a private TLS route. The endpoint requires both the matching bearer credential and a single Space key in `X-API-Key`. An unset secret denies all requests. Never reuse the Chain creation credential.
+Configure a dedicated high-entropy `MNEMO_SPACE_REVOKE_SECRET` on every replica before enabling revocation in a trusted control plane. Keep `POST /internal/v1/spaces/revoke` reachable only over a private network, never from the public internet, and use TLS whenever the traffic crosses an untrusted network. The endpoint requires both the matching bearer credential and a single Space key in `X-API-Key`. An unset secret denies all requests. Never reuse the Chain creation credential.
 
 A successful call returns 204, including retries. Revocation soft-deletes the underlying tenant and blocks subsequent header, path and Chain node access, including for legacy Spaces. Revocation atomically detaches the tenant from every Chain. Remaining nodes keep their order, and a stale node update cannot reattach a revoked tenant. Only use it after authorizing deletion of the entire Space. Stored memories and the credential mapping remain available for retention and settlement of previously accepted operations. There is no data purge or automatic undo.
+
+The optional JSON body `{"revoked_by_user_id": "..."}` names the user who asked for the deletion. Every request that presents the correct bearer credential writes a `space revocation` line to the server log with `outcome`, `tenant` (a fingerprint, never the key), `revoked_by_user_id` and `request_id`. The user ID is reported by the caller and is not verified.
 
 #### Runtime Usage Quota And Metering
 
