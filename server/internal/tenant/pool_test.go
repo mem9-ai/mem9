@@ -357,18 +357,48 @@ func TestPool_FullPoolMakesRoomForAnotherTenant(t *testing.T) {
 	}
 }
 
-func TestPool_BrokenHandleIsNotRevived(t *testing.T) {
-	pool := NewPool(PoolConfig{})
+func TestPool_BrokenHandleIsNotTriedAgain(t *testing.T) {
+	pool := NewPool(PoolConfig{TotalLimit: 1})
 	defer pool.Close()
-	broken := sql.OpenDB(&testConnector{pingErr: errors.New("gone")})
-	fresh := sql.OpenDB(&testConnector{})
-	withSQLOpen(t, func(string, string) (*sql.DB, error) { return fresh, nil })
-	cacheTenantConn(pool, "tenant-1", broken)
+	connector := &testConnector{pingErr: errors.New("gone")}
+	withSQLOpen(t, func(string, string) (*sql.DB, error) { return nil, errors.New("unreachable") })
+	cacheTenantConn(pool, "tenant-1", sql.OpenDB(connector))
 
-	for range 2 {
-		if got, err := pool.Get(context.Background(), "tenant-1", "tenant-1"); err != nil || got != fresh {
-			t.Fatalf("Get() = %p, %v, want the new handle", got, err)
-		}
+	if _, err := pool.Get(context.Background(), "tenant-1", "tenant-1"); err == nil {
+		t.Fatal("expected an error")
+	}
+	before := connector.connectCalls.Load()
+	if _, err := pool.Get(context.Background(), "tenant-1", "tenant-1"); err == nil {
+		t.Fatal("expected an error")
+	}
+	if connector.connectCalls.Load() != before {
+		t.Fatal("the broken handle was tried again")
+	}
+}
+
+func TestPool_StalledRetiredHandleFailsFastAndEvictsNobody(t *testing.T) {
+	pool := NewPool(PoolConfig{TotalLimit: 1, ConnectTimeout: 50 * time.Millisecond})
+	defer pool.Close()
+	stalled := &testConnector{}
+	withSQLOpen(t, func(string, string) (*sql.DB, error) { return nil, errors.New("unreachable") })
+	cacheTenantConn(pool, "down", sql.OpenDB(stalled))
+	pool.evictIdle(time.Now().Add(pool.idleTimeout + time.Minute))
+	stalled.pingRelease = make(chan struct{})
+	cacheTenantConn(pool, "healthy", sql.OpenDB(&testConnector{}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := pool.Get(ctx, "down", "down"); err == nil {
+		t.Fatal("expected an error")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the lookup waited for the caller's deadline instead of the connect timeout")
+	}
+	if _, ok := pool.Stats()["healthy"]; !ok {
+		t.Fatal("an unreachable tenant pushed out a healthy one")
+	}
+	if pool.opening != 0 {
+		t.Fatalf("opening = %d after a failed attempt", pool.opening)
 	}
 }
 

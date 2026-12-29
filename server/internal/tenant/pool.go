@@ -24,8 +24,9 @@ var ErrPoolFull = errors.New("tenant pool: total limit reached")
 // go of it. Work that keeps a handle past its request must finish within it.
 const HandleGrace = time.Hour
 
-// maxRetiredPerSlot bounds retired handles as a multiple of the total limit.
-// They hold no idle connections, so they cost memory only.
+// maxRetiredPerSlot is how many retired handles there may be, as a multiple of the
+// total limit, before a full pool stops making room. They hold no idle
+// connections, so they cost memory only.
 const maxRetiredPerSlot = 10
 
 var sqlOpen = sql.Open
@@ -133,9 +134,6 @@ func (p *TenantPool) Get(ctx context.Context, tenantID string, dsn string) (*sql
 	p.mu.RLock()
 	conn, ok := p.conns[tenantID]
 	p.mu.RUnlock()
-	if !ok {
-		conn, ok = p.revive(tenantID)
-	}
 
 	if ok {
 		pingStart := time.Now()
@@ -205,7 +203,12 @@ func (p *TenantPool) openTenantDB(tenantID string, dsn string) (*sql.DB, error) 
 		return nil, fmt.Errorf("%w (%d)", ErrPoolFull, p.totalLimit)
 	}
 	p.opening++
+	retired := p.newestRetiredLocked(tenantID)
 	p.mu.Unlock()
+
+	if retired != nil && p.revive(retired) {
+		return retired.db, nil
+	}
 
 	driver := "mysql"
 	if p.backend == "postgres" || p.backend == "db9" {
@@ -264,30 +267,45 @@ func (p *TenantPool) openTenantDB(tenantID string, dsn string) (*sql.DB, error) 
 	return db, nil
 }
 
-// revive hands out the tenant's newest retired handle again. That saves a new
-// open when tenants take turns in a full pool.
-func (p *TenantPool) revive(tenantID string) (*tenantConn, bool) {
-	p.mu.Lock()
-	if conn, ok := p.conns[tenantID]; ok {
-		p.mu.Unlock()
-		return conn, true
-	}
+// newestRetiredLocked returns the tenant's retired handle to try again, if any.
+// The caller holds p.mu.
+func (p *TenantPool) newestRetiredLocked(tenantID string) *tenantConn {
 	var newest *tenantConn
 	for _, conn := range p.retired {
 		if conn.tenantID == tenantID && !conn.broken && (newest == nil || conn.closeAt.After(newest.closeAt)) {
 			newest = conn
 		}
 	}
-	if newest == nil {
+	return newest
+}
+
+// revive puts a retired handle back into the pool. That saves a new open when
+// tenants take turns in a full pool. Like an open, it checks the connection first,
+// so a tenant database that cannot be reached pushes nobody out. The caller has
+// counted the attempt in p.opening; success takes it off again.
+func (p *TenantPool) revive(conn *tenantConn) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), p.connectTimeout)
+	defer cancel()
+	err := conn.db.PingContext(ctx)
+
+	p.mu.Lock()
+	if err != nil {
+		conn.broken = true
 		p.mu.Unlock()
-		return nil, false
+		return false
 	}
-	delete(p.retired, newest.db)
-	changed := append(p.activateLocked(newest, time.Now()), newest)
+	if p.retired[conn.db] == nil {
+		// It was closed meanwhile.
+		p.mu.Unlock()
+		return false
+	}
+	delete(p.retired, conn.db)
+	p.opening--
+	evicted := p.activateLocked(conn, time.Now())
 	p.mu.Unlock()
 
-	p.syncIdleConns(changed...)
-	return newest, true
+	p.syncIdleConns(append(evicted, conn)...)
+	return true
 }
 
 // activateLocked puts conn into the pool and returns the handles it retired to
@@ -348,12 +366,12 @@ func (p *TenantPool) removeIfMatch(tenantID string, expected *tenantConn) bool {
 	}
 
 	p.mu.Lock()
+	expected.broken = true
 	current, ok := p.conns[tenantID]
 	if !ok || current != expected {
 		p.mu.Unlock()
 		return false
 	}
-	expected.broken = true
 	p.retireLocked(expected, time.Now())
 	p.mu.Unlock()
 
