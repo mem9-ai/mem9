@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -51,7 +52,21 @@ type UpdateSpaceChainRequest struct {
 }
 
 type ReplaceSpaceChainNodesRequest struct {
-	Nodes []SpaceChainNodeInput `json:"nodes"`
+	Nodes           []SpaceChainNodeInput `json:"nodes"`
+	UpdatedByUserID string                `json:"updated_by_user_id,omitempty"`
+}
+
+// SpaceChainNodeChange is what a node replacement did, for the audit log. The
+// lists hold tenant IDs, which can be legacy Space keys: never log them as is.
+// Until Committed is true they describe the attempt.
+type SpaceChainNodeChange struct {
+	Committed bool
+	// Tenants is every Space written to the chain, in order. Added and Removed
+	// compare it with the nodes read just before the write, so concurrent
+	// replacements can blur them, but never Tenants.
+	Tenants []string
+	Added   []string
+	Removed []string
 }
 
 type SpaceChainNodeInput struct {
@@ -306,14 +321,17 @@ func (s *SpaceChainService) DisableBinding(ctx context.Context, chainID, binding
 	return s.chains.DisableBinding(ctx, chainID, bindingID, strings.TrimSpace(disabledByUserID))
 }
 
-func (s *SpaceChainService) ReplaceNodes(ctx context.Context, chainID string, req ReplaceSpaceChainNodesRequest) ([]domain.SpaceChainNode, error) {
+// ReplaceNodes swaps the whole node list. The change it returns is filled in as
+// soon as every Space key resolved, even if the call then fails.
+func (s *SpaceChainService) ReplaceNodes(ctx context.Context, chainID string, req ReplaceSpaceChainNodesRequest) ([]domain.SpaceChainNode, SpaceChainNodeChange, error) {
+	var change SpaceChainNodeChange
 	chainID = strings.TrimSpace(chainID)
 	if chainID == "" {
-		return nil, &domain.ValidationError{Field: "chain_id", Message: "required"}
+		return nil, change, &domain.ValidationError{Field: "chain_id", Message: "required"}
 	}
 	existingNodes, err := s.chains.ListNodes(ctx, chainID)
 	if err != nil {
-		return nil, err
+		return nil, change, err
 	}
 	existingPolicies := routingPoliciesByStableNodeKey(existingNodes)
 	nodes := make([]domain.SpaceChainNode, 0, len(req.Nodes))
@@ -322,26 +340,26 @@ func (s *SpaceChainService) ReplaceNodes(ctx context.Context, chainID string, re
 	for i, in := range req.Nodes {
 		key := strings.TrimSpace(in.TenantID)
 		if key == "" {
-			return nil, &domain.ValidationError{Field: "nodes", Message: "tenant_id required"}
+			return nil, change, &domain.ValidationError{Field: "nodes", Message: "tenant_id required"}
 		}
 		if strings.HasPrefix(key, domain.ChainKeyPrefix) {
-			return nil, &domain.ValidationError{Field: "nodes", Message: "chain nodes must be spaces, not Space Chains"}
+			return nil, change, &domain.ValidationError{Field: "nodes", Message: "chain nodes must be spaces, not Space Chains"}
 		}
 		// The wire field is historically named tenant_id but carries a Space key.
 		mapping, err := s.credentials.Lookup(ctx, key)
 		if err != nil {
-			return nil, err
+			return nil, change, err
 		}
 		tenantID := mapping.TenantID
 		if _, ok := seenTenant[tenantID]; ok {
-			return nil, &domain.ValidationError{Field: "nodes", Message: "duplicate tenant_id"}
+			return nil, change, &domain.ValidationError{Field: "nodes", Message: "duplicate tenant_id"}
 		}
 		seenTenant[tenantID] = struct{}{}
 
 		externalSpaceID := strings.TrimSpace(in.ExternalSpaceID)
 		if externalSpaceID != "" {
 			if _, ok := seenExternal[externalSpaceID]; ok {
-				return nil, &domain.ValidationError{Field: "nodes", Message: "duplicate external_space_id"}
+				return nil, change, &domain.ValidationError{Field: "nodes", Message: "duplicate external_space_id"}
 			}
 			seenExternal[externalSpaceID] = struct{}{}
 		}
@@ -360,10 +378,30 @@ func (s *SpaceChainService) ReplaceNodes(ctx context.Context, chainID string, re
 		}
 		nodes = append(nodes, node)
 	}
+	change = diffSpaceChainNodes(existingNodes, nodes)
 	if err := s.chains.ReplaceNodes(ctx, chainID, nodes); err != nil {
-		return nil, err
+		return nil, change, err
 	}
-	return s.chains.ListNodes(ctx, chainID)
+	change.Committed = true
+	stored, err := s.chains.ListNodes(ctx, chainID)
+	return stored, change, err
+}
+
+func diffSpaceChainNodes(before, after []domain.SpaceChainNode) SpaceChainNodeChange {
+	missingFrom := func(other []domain.SpaceChainNode, nodes []domain.SpaceChainNode) []string {
+		out := []string{}
+		for _, node := range nodes {
+			if !slices.ContainsFunc(other, func(o domain.SpaceChainNode) bool { return o.TenantID == node.TenantID }) {
+				out = append(out, node.TenantID)
+			}
+		}
+		return out
+	}
+	return SpaceChainNodeChange{
+		Tenants: missingFrom(nil, after),
+		Added:   missingFrom(before, after),
+		Removed: missingFrom(after, before),
+	}
 }
 
 func routingPoliciesByStableNodeKey(nodes []domain.SpaceChainNode) map[string]domain.SpaceChainNode {

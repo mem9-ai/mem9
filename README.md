@@ -146,7 +146,7 @@ Space Chains let you compose ordered multi-space recall and routing pipelines. E
 | `PATCH` | `/v1alpha2/space-chains/{chainID}` | Update Space Chain name/description. Requires the management key |
 | `DELETE` | `/v1alpha2/space-chains/{chainID}` | Soft-delete a Space Chain. Retrying with an enabled management key for that same deleted Chain returns 204. Other operations still require a live Chain |
 | `GET` | `/v1alpha2/space-chains/{chainID}/nodes` | List all nodes in the chain (ordered by position). Requires the management key |
-| `PUT` | `/v1alpha2/space-chains/{chainID}/nodes` | Replace all nodes in the chain (full replacement). Requires the management key |
+| `PUT` | `/v1alpha2/space-chains/{chainID}/nodes` | Replace all nodes in the chain (full replacement). The optional `updated_by_user_id` names the user behind the change for the [audit log](#space-chain-node-audit-log). Requires the management key |
 | `PUT` | `/v1alpha2/space-chains/{chainID}/nodes/{nodeID}/routing-policy` | Update routing policy for a specific chain node. Requires the management key |
 | `GET` | `/v1alpha2/space-chains/{chainID}/bindings` | List all keys (bindings) of the chain, each with its `role` and a masked key. Requires the management key |
 | `POST` | `/v1alpha2/space-chains/{chainID}/bindings` | Issue another key for the chain. It is always a memory key; a `role` in the body is ignored. The body is optional: it may carry `chain_api_key` to supply your own key (it must start with `chain_`) and `created_by_user_id`. The `201` response is the new binding: `id`, `chain_id`, `role`, `chain_api_key` (shown only now), `disabled` and `created_at`. Requires the management key |
@@ -298,6 +298,21 @@ By default, anyone who can reach the server can create a Space Chain. The create
 | `MNEMO_SPACE_CHAIN_CREATE_SECRET` | When the gate is on | — | The create secret. Surrounding whitespace is ignored. The server refuses to start if the gate is on and this is empty. Keep it in a secret store; it is never written to logs, errors or responses |
 
 With the gate on, `POST /v1alpha2/space-chains` must carry `Authorization: Bearer <create secret>`. A request with no credential or a wrong one gets `401` and nothing is created; the answer is the same in both cases. The check runs before the request body is read. Only this one route is affected: every other endpoint, including the ones that use the returned `chain_` keys, works as before, and a successful create returns the response described under Space Chain Management.
+
+#### Space Chain Node Audit Log
+
+Every `PUT /v1alpha2/space-chains/{chainID}/nodes` request that presents the chain's management key writes a `space chain node replacement` line to the server log:
+
+| Field | Meaning |
+|-------|---------|
+| `outcome` | `succeeded` once the new node list is stored, otherwise `failed` |
+| `chain_id` | The chain |
+| `tenants` | Every Space in the new node list, in order |
+| `added`, `removed` | The difference from the previous node list |
+| `updated_by_user_id` | The user the caller reported. It is not verified, and is empty when the caller sent none |
+| `request_id` | Links to the request log line, which has the client address |
+
+Spaces appear as fingerprints, never as keys, in the same format as `tenant` in the `space revocation` line. On a failed request the three lists describe what was attempted, and are empty when the request was refused before every Space key was accepted. Revoking a Space also removes it from its chains; that is recorded by the `space revocation` line only.
 
 #### Provisioning And Pooling
 

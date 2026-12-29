@@ -11,6 +11,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/qiffang/mnemos/server/internal/domain"
+	"github.com/qiffang/mnemos/server/internal/logsafe"
 	"github.com/qiffang/mnemos/server/internal/middleware"
 	"github.com/qiffang/mnemos/server/internal/service"
 )
@@ -173,16 +174,66 @@ func (s *Server) replaceSpaceChainNodes(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var req replaceSpaceChainNodesRequest
-	if err := decode(r, &req); err != nil {
-		s.handleError(r.Context(), w, err)
-		return
-	}
-	nodes, err := s.chains.ReplaceNodes(r.Context(), chi.URLParam(r, "chainID"), req)
+	nodes, change, err := s.replaceNodes(r, &req)
+	s.logSpaceChainNodeChange(r, req, change, err)
 	if err != nil {
 		s.handleError(r.Context(), w, err)
 		return
 	}
 	respond(w, http.StatusOK, map[string]any{"nodes": newSpaceChainNodeViews(nodes)})
+}
+
+func (s *Server) replaceNodes(r *http.Request, req *replaceSpaceChainNodesRequest) ([]domain.SpaceChainNode, service.SpaceChainNodeChange, error) {
+	if err := decode(r, req); err != nil {
+		return nil, service.SpaceChainNodeChange{}, err
+	}
+	if len(req.UpdatedByUserID) > maxReportedUserIDBytes {
+		req.UpdatedByUserID = ""
+		return nil, service.SpaceChainNodeChange{}, &domain.ValidationError{Field: "updated_by_user_id", Message: "too long"}
+	}
+	return s.chains.ReplaceNodes(r.Context(), chi.URLParam(r, "chainID"), *req)
+}
+
+// logSpaceChainNodeChange writes the audit record of a node replacement that
+// presented the chain's management key. The user ID is what the caller reported.
+// A replacement that was committed counts as succeeded even if the response
+// failed afterwards.
+func (s *Server) logSpaceChainNodeChange(r *http.Request, req replaceSpaceChainNodesRequest, change service.SpaceChainNodeChange, err error) {
+	level, outcome := slog.LevelInfo, "succeeded"
+	if !change.Committed {
+		outcome = "failed"
+	}
+	if err != nil {
+		level = slog.LevelWarn
+	}
+	attrs := []slog.Attr{
+		slog.String("outcome", outcome),
+		slog.String("chain_id", chi.URLParam(r, "chainID")),
+		slog.Any("tenants", tenantFingerprints(change.Tenants)),
+		slog.Any("added", tenantFingerprints(change.Added)),
+		slog.Any("removed", tenantFingerprints(change.Removed)),
+		slog.String("updated_by_user_id", req.UpdatedByUserID),
+	}
+	if err != nil {
+		secrets := append([]string{strings.TrimSpace(r.Header.Get(middleware.APIKeyHeader))}, change.Tenants...)
+		for _, node := range req.Nodes {
+			secrets = append(secrets, strings.TrimSpace(node.TenantID))
+		}
+		attrs = append(attrs, slog.Any("err", logsafe.Error(err, secrets...)))
+	}
+	logger := s.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.LogAttrs(r.Context(), level, "space chain node replacement", attrs...)
+}
+
+func tenantFingerprints(ids []string) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = logsafe.TenantID(id)
+	}
+	return out
 }
 
 func (s *Server) updateSpaceChainNodeRoutingPolicy(w http.ResponseWriter, r *http.Request) {
