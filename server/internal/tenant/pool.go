@@ -138,7 +138,7 @@ func (p *TenantPool) Get(ctx context.Context, tenantID string, dsn string) (*sql
 
 	if ok {
 		pingStart := time.Now()
-		if err := p.check(ctx, conn.db); err == nil {
+		if err := conn.db.PingContext(ctx); err == nil {
 			p.mu.Lock()
 			if cached, stillOk := p.conns[tenantID]; stillOk {
 				cached.lastUsed = time.Now()
@@ -187,18 +187,6 @@ func (p *TenantPool) Get(ctx context.Context, tenantID string, dsn string) (*sql
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-}
-
-// check verifies that db still reaches its database, within the connect timeout.
-// A handle with every connection in a query passes without a ping, which would
-// only wait behind those queries.
-func (p *TenantPool) check(ctx context.Context, db *sql.DB) error {
-	if db.Stats().InUse >= p.maxOpen {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(ctx, p.connectTimeout)
-	defer cancel()
-	return db.PingContext(ctx)
 }
 
 func (p *TenantPool) openTenantDB(tenantID string, dsn string) (*sql.DB, error) {
@@ -313,9 +301,15 @@ func (p *TenantPool) newestRetiredLocked(tenantID, dsn string) *tenantConn {
 // so a tenant database that cannot be reached pushes nobody out. The caller has
 // counted the attempt in p.opening; success takes it off again.
 func (p *TenantPool) revive(conn *tenantConn) bool {
+	if p.maxOpen > 0 && conn.db.Stats().InUse >= p.maxOpen {
+		// Its holders use every connection, so a check would only wait behind them.
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), p.connectTimeout)
+	defer cancel()
 	// Keep the connection of a successful check for the query that follows.
 	conn.db.SetMaxIdleConns(p.maxIdle)
-	err := p.check(context.Background(), conn.db)
+	err := conn.db.PingContext(ctx)
 
 	p.mu.Lock()
 	if err != nil || p.retired[conn.db] == nil {

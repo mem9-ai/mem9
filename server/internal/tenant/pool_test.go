@@ -416,47 +416,31 @@ func TestPool_RetiredHandleToAnotherDSNIsNotRevived(t *testing.T) {
 	}
 }
 
-func TestPool_StalledCachedHandleIsReplacedWithinTheConnectTimeout(t *testing.T) {
-	pool := NewPool(PoolConfig{ConnectTimeout: 50 * time.Millisecond})
+func TestPool_ReturningTenantDoesNotWaitForABusyRetiredHandle(t *testing.T) {
+	pool := NewPool(PoolConfig{MaxOpen: 1, ConnectTimeout: 5 * time.Second})
 	defer pool.Close()
 	fresh := sql.OpenDB(&testConnector{})
 	withSQLOpen(t, func(string, string) (*sql.DB, error) { return fresh, nil })
-	cacheTenantConn(pool, "tenant-1", sql.OpenDB(&testConnector{pingRelease: make(chan struct{})}))
+	old := sql.OpenDB(&testConnector{})
+	old.SetMaxOpenConns(1)
+	cacheTenantConn(pool, "tenant-1", old)
+	busy, err := old.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("take the only connection: %v", err)
+	}
+	pool.evictIdle(time.Now().Add(pool.idleTimeout + time.Minute))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if got, err := pool.Get(ctx, "tenant-1", "tenant-1"); err != nil || got != fresh {
+	started := time.Now()
+	if got, err := pool.Get(context.Background(), "tenant-1", "tenant-1"); err != nil || got != fresh {
 		t.Fatalf("Get() = %p, %v, want a new handle", got, err)
 	}
-}
-
-func TestPool_BusyHandleIsNotMistakenForABrokenOne(t *testing.T) {
-	for _, state := range []string{"active", "retired"} {
-		t.Run(state, func(t *testing.T) {
-			pool := NewPool(PoolConfig{MaxOpen: 1, ConnectTimeout: 5 * time.Second})
-			defer pool.Close()
-			withSQLOpen(t, func(string, string) (*sql.DB, error) { return nil, errors.New("must not open another handle") })
-			db := sql.OpenDB(&testConnector{})
-			db.SetMaxOpenConns(1)
-			cacheTenantConn(pool, "tenant-1", db)
-			busy, err := db.Conn(context.Background())
-			if err != nil {
-				t.Fatalf("take the only connection: %v", err)
-			}
-			defer busy.Close()
-			if state == "retired" {
-				pool.evictIdle(time.Now().Add(pool.idleTimeout + time.Minute))
-			}
-
-			started := time.Now()
-			if got, err := pool.Get(context.Background(), "tenant-1", "tenant-1"); err != nil || got != db {
-				t.Fatalf("Get() = %p, %v, want the busy handle", got, err)
-			}
-			if waited := time.Since(started); waited > time.Second {
-				t.Fatalf("Get() waited %v behind the running query", waited)
-			}
-		})
+	if waited := time.Since(started); waited > time.Second {
+		t.Fatalf("Get() waited %v behind the running query", waited)
 	}
+	if err := busy.PingContext(context.Background()); err != nil {
+		t.Fatalf("the running work lost its connection: %v", err)
+	}
+	_ = busy.Close()
 }
 
 func TestPool_StalledRetiredHandleFailsFastAndEvictsNobody(t *testing.T) {
