@@ -239,9 +239,12 @@ func TestWebhookQuery(t *testing.T) {
 		t.Error("busy webhook deliveries are not the newest ten, newest first")
 	}
 
-	for range 1000 {
-		addWebhook(webhook.ScopeTenant, mapped)
+	rows, args := make([]string, 1000), make([]any, 0, 2000)
+	for i := range rows {
+		rows[i] = "(?, 'tenant', ?, 'hook', 'https://example.com/hook', '[]', 'sealed')"
+		args = append(args, uuid.NewString(), mapped)
 	}
+	exec(t, ctx, db, "INSERT INTO webhook_endpoints(id,scope_type,scope_id,name,url,events_json,secret_ciphertext) VALUES "+strings.Join(rows, ","), args...)
 	if w := post(map[string]any{"scopes": []scope{{"ref": "a", "api_key": mappedKey}}}); w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "too_many_webhooks") {
 		t.Errorf("1001 webhooks: status = %d, want an explicit 422", w.Code)
 	}
