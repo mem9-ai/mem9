@@ -197,17 +197,32 @@ func (p *TenantPool) openTenantDB(tenantID string, dsn string) (*sql.DB, error) 
 	}
 	// A full pool makes room when the open succeeds, so a tenant database that
 	// cannot be reached never pushes out one that works.
-	if p.opening >= p.totalLimit || !p.canRetireLocked() {
+	// A retired handle that comes back swaps places with one that leaves, so it is
+	// welcome even at the bound of retired handles.
+	retired := p.newestRetiredLocked(tenantID)
+	if p.opening >= p.totalLimit || (retired == nil && !p.canRetireLocked()) {
 		p.mu.Unlock()
 		metrics.TenantPoolRejectionsTotal.Inc()
 		return nil, fmt.Errorf("%w (%d)", ErrPoolFull, p.totalLimit)
 	}
 	p.opening++
-	retired := p.newestRetiredLocked(tenantID)
 	p.mu.Unlock()
 
-	if retired != nil && p.revive(retired) {
-		return retired.db, nil
+	if retired != nil {
+		if p.revive(retired) {
+			return retired.db, nil
+		}
+		p.mu.Lock()
+		p.opening--
+		full := !p.canRetireLocked()
+		if !full {
+			p.opening++
+		}
+		p.mu.Unlock()
+		if full {
+			metrics.TenantPoolRejectionsTotal.Inc()
+			return nil, fmt.Errorf("%w (%d)", ErrPoolFull, p.totalLimit)
+		}
 	}
 
 	driver := "mysql"
@@ -286,17 +301,16 @@ func (p *TenantPool) newestRetiredLocked(tenantID string) *tenantConn {
 func (p *TenantPool) revive(conn *tenantConn) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), p.connectTimeout)
 	defer cancel()
+	// Keep the connection of a successful check for the query that follows.
+	conn.db.SetMaxIdleConns(p.maxIdle)
 	err := conn.db.PingContext(ctx)
 
 	p.mu.Lock()
-	if err != nil {
+	if err != nil || p.retired[conn.db] == nil {
+		// The check failed, or the handle was closed meanwhile.
 		conn.broken = true
 		p.mu.Unlock()
-		return false
-	}
-	if p.retired[conn.db] == nil {
-		// It was closed meanwhile.
-		p.mu.Unlock()
+		p.syncIdleConns(conn)
 		return false
 	}
 	delete(p.retired, conn.db)

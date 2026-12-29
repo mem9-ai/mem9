@@ -352,8 +352,8 @@ func TestPool_FullPoolMakesRoomForAnotherTenant(t *testing.T) {
 		t.Fatal("a returning tenant did not get its handle back")
 	}
 	cached("a", "c")
-	if err := oldest.PingContext(context.Background()); err != nil || oldest.Stats().Idle == 0 {
-		t.Fatalf("the returned handle keeps no idle connection (ping error %v)", err)
+	if idle := oldest.Stats().Idle; idle != 1 {
+		t.Fatalf("the returned handle has %d idle connections, want the one just checked", idle)
 	}
 }
 
@@ -416,6 +416,15 @@ func TestPool_RetiredHandlesAreBoundedAndReported(t *testing.T) {
 	}
 	if _, err := pool.Get(context.Background(), "one-too-many", "dsn"); !errors.Is(err, ErrPoolFull) {
 		t.Fatalf("error = %v, want ErrPoolFull", err)
+	}
+	last := fmt.Sprint("tenant-", maxRetiredPerSlot)
+	for _, returning := range []string{"tenant-0", last} {
+		if _, err := pool.Get(context.Background(), returning, "dsn"); err != nil {
+			t.Fatalf("%s was refused although it has a handle: %v", returning, err)
+		}
+	}
+	if pool.opening != 0 || len(pool.retired) != maxRetiredPerSlot {
+		t.Fatalf("opening = %d, retired = %d", pool.opening, len(pool.retired))
 	}
 
 	pool.closeRetired(time.Now().Add(HandleGrace + time.Minute))
