@@ -105,6 +105,10 @@ func (s *Server) reconcileRoutedChainFacts(ctx context.Context, auth *domain.Aut
 	if logger == nil {
 		logger = slog.Default()
 	}
+	origin := service.SpaceChainOrigin{
+		ChainID:               auth.Chain.ChainID,
+		SourceExternalSpaceID: strings.TrimSpace(firstChainNode(auth).ExternalSpaceID),
+	}
 	for targetID, factsForTarget := range grouped {
 		targetID := targetID
 		factsForTarget := factsForTarget
@@ -138,7 +142,7 @@ func (s *Server) reconcileRoutedChainFacts(ctx context.Context, auth *domain.Aut
 					return
 				}
 			}
-			result, err := targetSvc.ingest.ReconcilePhase2(ctx, nodeAuth.AgentName, req.AgentID, req.AppID, req.SessionID, factsForTarget, req.ExternalProvenance)
+			result, err := targetSvc.ingest.ReconcileRoutedFacts(ctx, nodeAuth.AgentName, req.AgentID, req.AppID, req.SessionID, factsForTarget, req.ExternalProvenance, origin)
 			if err != nil {
 				if s.runtimeUsageEnabled() && lease != nil {
 					s.afterRuntimeUsageMemoryCreateFailure(ctx, lease, err)
@@ -171,6 +175,18 @@ func (s *Server) reconcileRoutedChainFacts(ctx context.Context, auth *domain.Aut
 				out.warnings += max(1, result.Warnings)
 				mu.Unlock()
 				return
+			}
+			// The only record of a routed delete, which leaves no new memory to
+			// carry the origin. Never log node tenant IDs: they can be Space keys.
+			if len(result.Changes) > 0 {
+				logger.InfoContext(ctx, "space chain routed facts written",
+					"chain_id", auth.Chain.ChainID,
+					"source_space_id", origin.SourceExternalSpaceID,
+					"target_space_id", targetID,
+					"agent_id", req.AgentID,
+					"session_id", req.SessionID,
+					"changes", result.Changes,
+				)
 			}
 			if s.runtimeUsageEnabled() && lease != nil {
 				if err := withRuntimeUsagePostSuccessContext(ctx, func(ctx context.Context) error {

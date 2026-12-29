@@ -52,11 +52,13 @@ Handler 驱动的消息管线首先调用 `StripInjectedContext`，移除插件�
 
 `prepareExtractionInputWithPolicy` 会跳过空消息、规范化 role 和 content，并记录清洗后消息对应的原始索引。格式化后的对话最多保留 1,000,000 个 rune；单条 `content` 入口在包成 `User:` 消息前最多保留 32,000 个 rune。
 
+对于 `messages` 输入，tool 和 system 消息（包括 `toolResult`、`function`、`developer` 等写法，不区分大小写）在进入 prompt 之前就由 `blankToolMessages` 去掉，LLM 看不到它们。其他未知 role 会保留。原始 session 仍会完整保存。`content` 输入不做这一步，因为其中的 `System:` 等字样可能只是用户笔记里的普通文字。
+
 ## 2. 哪些消息可以成为事实来源
 
 默认策略只从 `user` 消息抽取事实，`system` 和 `tool` 永远不参与事实抽取。启用 `includeAssistantFacts` 后，`assistant` 只允许贡献关于用户世界、项目、系统、决策或已确认结果的具体长期断言，不能把建议、猜测、提问或自我描述当作用户事实。
 
-这一规则只约束 facts；`message_tags` 仍然会为 user、assistant、tool、system 的每条消息生成对应位置的标签。
+`message_tags` 与输入消息按位置一一对应。tool 和 system 消息没有进入 prompt，所以它们的标签始终是空数组。
 
 ## 3. LLM 抽取契约
 
@@ -91,6 +93,8 @@ LLM 必须返回 JSON。首次解析失败时会发起一次 JSON 修复重试�
 每个事实会获得 `source_seqs` 和 `source_turns`。若 LLM 没有直接返回来源序号，服务会根据事实文本与允许来源消息之间的 token 重合度推断，最多保留 6 个来源序号，再把对应 role/content 写入 metadata。
 
 这一设计让最终 insight 能够追溯到原始对话，同时让 Reconcile 改写后的文本仍可通过相似 token 重新关联到最可能的来源 facts。
+
+由 Space Chain 路由写入的 insight 会在 metadata 中带上 `routed_from_space_chain`（`chain_id` 和 `source_external_space_id`）。每次写入新版本时都会重新设置或清除它，因此直接写入更新了路由来的记忆后，不会再带这个标记。它只用于排查，不能作为权限判断依据。路由写入产生的新增、更新和删除还会记录到 `space chain routed facts written` 日志。
 
 ## 7. 空结果与失败语义
 
