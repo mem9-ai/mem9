@@ -232,13 +232,7 @@ Consumers should verify the timestamp tolerance, recompute with the current sign
 - delivered timestamp
 - `idx_webhook_deliveries_endpoint` finds the newest deliveries of a webhook
 
-A TiDB or MySQL database created before that index existed does not get it automatically. Add it before upgrading; without it these reads work but slow down as the delivery history grows:
-
-```sql
-CREATE INDEX idx_webhook_deliveries_endpoint ON webhook_deliveries (endpoint_id, created_at, id);
-```
-
-PostgreSQL and db9 deployments create it at startup.
+The server adds that index in the background after it starts, if the table does not have it yet. Until the log says `webhook delivery index ready`, reads by webhook work but slow down as the delivery history grows. A failure is logged and does not stop the server; the next start tries again.
 
 ## Delivery State Machine
 
@@ -265,7 +259,7 @@ Space webhooks are bound to a tenant and only observe that Space. Space Chain we
 
 ## Console Integration
 
-`mem9-console-server` proxies webhook CRUD/test/rotate/delivery calls to mem9 using the current Space API key or Chain management key. It also exposes project-level aggregation endpoints, which it answers with `POST /internal/v1/webhooks/query`.
+`mem9-console-server` proxies webhook CRUD/test/rotate/delivery calls to mem9 using the current Space API key or Chain management key. It also exposes project-level webhook lists. `POST /internal/v1/webhooks/query` lets it read many scopes without one call per resource.
 
 `mem9-console-fe` renders a project-level `/console/webhooks` page from those aggregation APIs. It never calls mem9 directly and never stores webhook secrets.
 

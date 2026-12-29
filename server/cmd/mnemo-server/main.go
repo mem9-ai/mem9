@@ -149,6 +149,13 @@ func main() {
 			logger.Error("webhook dispatcher stopped", "err", err)
 		}
 	}()
+	go func() {
+		if err := webhookStore.EnsureDeliveryIndex(webhookWorkerCtx); err != nil {
+			logger.Warn("webhook delivery index not created; webhook reads stay slow until a later start creates it", "err", err)
+			return
+		}
+		logger.Info("webhook delivery index ready")
+	}()
 	logger.Info("webhook dispatcher initialized", "allow_local_http", allowLocalWebhookHTTP)
 
 	// Every chain-key request reads the binding role, so a failed schema change

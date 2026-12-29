@@ -1,8 +1,10 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -15,7 +17,9 @@ const (
 	maxWebhookQueryScopes = 100
 	maxWebhookQueryRefLen = 128
 	maxWebhookQueryKeyLen = 255
-	webhookQueryTimeout   = 5 * time.Second
+	// Room for 100 scopes at their longest.
+	maxWebhookQueryBodyBytes = 128 << 10
+	webhookQueryTimeout      = 5 * time.Second
 
 	// Each query uses the control-plane database that also serves authentication.
 	webhookQueryConcurrency = 4
@@ -45,6 +49,25 @@ type webhookQueryResult struct {
 	Ref      string                    `json:"ref"`
 	Found    bool                      `json:"found"`
 	Webhooks []webhook.EndpointSummary `json:"webhooks"`
+}
+
+// readWebhookQueryBody reads the body before the request takes one of the few
+// concurrency slots, so slow senders cannot hold them.
+func readWebhookQueryBody(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWebhookQueryBodyBytes))
+		if err != nil {
+			var sizeErr *http.MaxBytesError
+			if errors.As(err, &sizeErr) {
+				respondError(w, http.StatusRequestEntityTooLarge, "request body too large")
+				return
+			}
+			respondError(w, http.StatusBadRequest, "could not read the request body")
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		next.ServeHTTP(w, r)
+	})
 }
 
 // queryWebhooks lists the webhooks of many scopes. Each key gives access to its

@@ -206,6 +206,22 @@ func TestWebhookQuery(t *testing.T) {
 		t.Errorf("100 scopes: status = %d, want 200", w.Code)
 	}
 
+	if w := post(map[string]any{"scopes": []scope{{"ref": "a", "api_key": strings.Repeat("k", 200<<10)}}}); w.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("large body: status = %d, want 413", w.Code)
+	}
+
+	// An upgraded database gets the index; repeating the change is safe.
+	exec(t, ctx, db, "CREATE INDEX for_foreign_key ON webhook_deliveries (endpoint_id)")
+	exec(t, ctx, db, "DROP INDEX idx_webhook_deliveries_endpoint ON webhook_deliveries")
+	for range 2 {
+		must(t, webhookStore.EnsureDeliveryIndex(ctx))
+	}
+	var indexed int
+	must(t, db.QueryRowContext(ctx, "SELECT COUNT(*) FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name = 'idx_webhook_deliveries_endpoint'").Scan(&indexed))
+	if indexed != 3 {
+		t.Errorf("index columns = %d, want 3", indexed)
+	}
+
 	deliveries, err := webhookStore.ListEndpointDeliveries(ctx, quiet, 10)
 	must(t, err)
 	if len(deliveries) != 1 || deliveries[0].EndpointID != quiet || deliveries[0].EventType != webhook.EventMemoryAdded {

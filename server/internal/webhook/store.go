@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 
 	"github.com/qiffang/mnemos/server/internal/domain"
@@ -33,6 +34,28 @@ func (s *SQLStore) EnsureSchema(ctx context.Context) error {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("ensure webhook schema: %w", err)
 		}
+	}
+	return nil
+}
+
+// EnsureDeliveryIndex adds the index that finds the newest deliveries of a
+// webhook to a table created before the index existed. It only makes reads
+// faster and can take long on a large table, so a start must not wait for it or
+// fail because of it.
+func (s *SQLStore) EnsureDeliveryIndex(ctx context.Context) error {
+	query := `CREATE INDEX idx_webhook_deliveries_endpoint ON webhook_deliveries (endpoint_id, created_at, id)`
+	if s.backend == "postgres" || s.backend == "db9" {
+		query = strings.Replace(query, "CREATE INDEX", "CREATE INDEX IF NOT EXISTS", 1)
+	}
+	_, err := s.db.ExecContext(ctx, query)
+	// MySQL has no IF NOT EXISTS for indexes. Another instance may also have
+	// created it first.
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1061 {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("create webhook delivery index: %w", err)
 	}
 	return nil
 }
@@ -532,7 +555,6 @@ func (s *SQLStore) schemaStatements() []string {
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_poll ON webhook_deliveries(status, next_attempt_at)`,
 			`CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_event ON webhook_deliveries(event_id)`,
-			`CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_endpoint ON webhook_deliveries(endpoint_id, created_at, id)`,
 		}
 	}
 	return []string{

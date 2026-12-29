@@ -275,7 +275,7 @@ func (s *Server) Router(
 	r.Method(http.MethodPost, "/v1alpha1/mem9s", provision)
 
 	r.Post("/internal/v1/spaces/revoke", s.revokeSpaceKey)
-	r.With(chimw.ThrottleBacklog(webhookQueryConcurrency, webhookQueryBacklog, webhookQueryQueueWait)).
+	r.With(readWebhookQueryBody, chimw.ThrottleBacklog(webhookQueryConcurrency, webhookQueryBacklog, webhookQueryQueueWait)).
 		Post("/internal/v1/webhooks/query", s.queryWebhooks)
 
 	// Key status validates X-API-Key against control-plane state only.
