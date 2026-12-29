@@ -14,10 +14,8 @@ import (
 )
 
 const (
-	maxWebhookQueryScopes = 100
-	maxWebhookQueryRefLen = 128
-	maxWebhookQueryKeyLen = 255
-	// Room for 100 scopes at their longest.
+	maxWebhookQueryScopes    = 100
+	maxWebhookQueryRefLen    = 128
 	maxWebhookQueryBodyBytes = 128 << 10
 	webhookQueryTimeout      = 5 * time.Second
 
@@ -127,6 +125,8 @@ func (s *Server) queryWebhooks(w http.ResponseWriter, r *http.Request) {
 	respond(w, http.StatusOK, webhookQueryResponse{Results: results})
 }
 
+// validateWebhookQuery checks the shape of the request only. A missing or
+// malformed key makes its own scope not found and must not fail the others.
 func validateWebhookQuery(req webhookQueryRequest) error {
 	if len(req.Scopes) == 0 || len(req.Scopes) > maxWebhookQueryScopes {
 		return &domain.ValidationError{Field: "scopes", Message: "expected 1 to 100 scopes"}
@@ -140,9 +140,6 @@ func validateWebhookQuery(req webhookQueryRequest) error {
 			return &domain.ValidationError{Field: "ref", Message: "must be unique"}
 		}
 		seen[scope.Ref] = struct{}{}
-		if scope.APIKey == "" || len(scope.APIKey) > maxWebhookQueryKeyLen {
-			return &domain.ValidationError{Field: "api_key", Message: "required, at most 255 bytes"}
-		}
 	}
 	return nil
 }

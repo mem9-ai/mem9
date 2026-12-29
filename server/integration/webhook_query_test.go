@@ -152,6 +152,9 @@ func TestWebhookQuery(t *testing.T) {
 		{"ref": "no-chain-id", "api_key": managementKey},
 		{"ref": "memory-key", "api_key": memoryKey, "chain_id": chain},
 		{"ref": "disabled-key", "api_key": disabledKey, "chain_id": chain},
+		{"ref": "missing-key"},
+		{"ref": "long-key", "api_key": strings.Repeat("k", 512)},
+		{"ref": "long-chain-key", "api_key": "chain_" + strings.Repeat("k", 512), "chain_id": chain},
 		{"ref": "space-as-chain", "api_key": legacy, "chain_id": chain},
 	}})
 	if w.Code != http.StatusOK {
@@ -166,7 +169,7 @@ func TestWebhookQuery(t *testing.T) {
 		"mapped": {mappedHook: ""},
 		"chain":  {chainHook: ""},
 	}
-	if len(got.Results) != 13 {
+	if len(got.Results) != 16 {
 		t.Fatalf("results = %d, want one per scope", len(got.Results))
 	}
 	for _, result := range got.Results {
@@ -196,7 +199,6 @@ func TestWebhookQuery(t *testing.T) {
 		"too many":      map[string]any{"scopes": many},
 		"duplicate ref": map[string]any{"scopes": []scope{{"ref": "a", "api_key": legacy}, {"ref": "a", "api_key": mappedKey}}},
 		"missing ref":   map[string]any{"scopes": []scope{{"api_key": legacy}}},
-		"missing key":   map[string]any{"scopes": []scope{{"ref": "a"}}},
 	} {
 		if w := post(body); w.Code != http.StatusBadRequest {
 			t.Errorf("%s: status = %d, want 400", name, w.Code)
