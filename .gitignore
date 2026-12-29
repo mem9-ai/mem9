@@ -58,3 +58,6 @@ benchmark/MR-NIAH/.cache/
 
 # Local superpowers workflow artifacts
 docs/superpowers/
+
+# Local server keyring (see README "Create A Keyring")
+keyring.json

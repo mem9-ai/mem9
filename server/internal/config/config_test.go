@@ -77,6 +77,65 @@ func TestLoad_EncryptWriteFormat(t *testing.T) {
 	}
 }
 
+func TestCheckSecretStorage(t *testing.T) {
+	tests := []struct {
+		name          string
+		env           map[string]string
+		wantPlaintext bool
+		wantErr       bool
+	}{
+		{name: "nothing configured", wantPlaintext: true, wantErr: true},
+		{name: "development is not exempt", env: map[string]string{"MNEMO_ENV": "development"}, wantPlaintext: true, wantErr: true},
+		{name: "production", env: map[string]string{"MNEMO_ENV": "production"}, wantPlaintext: true, wantErr: true},
+		{name: "explicit plain", env: map[string]string{"MNEMO_ENCRYPT_TYPE": "PLAIN"}, wantPlaintext: true, wantErr: true},
+		{name: "none alias", env: map[string]string{"MNEMO_ENCRYPT_TYPE": "none"}, wantPlaintext: true, wantErr: true},
+		{name: "opt-out set to false", env: map[string]string{"MNEMO_ALLOW_PLAINTEXT_SECRETS": "false"}, wantPlaintext: true, wantErr: true},
+		{name: "plaintext explicitly allowed", env: map[string]string{"MNEMO_ALLOW_PLAINTEXT_SECRETS": "true"}, wantPlaintext: true},
+		{name: "enc_v1 with plain legacy reads", env: map[string]string{"MNEMO_ENCRYPT_WRITE_FORMAT": "enc_v1"}},
+		{name: "legacy writes with md5", env: map[string]string{"MNEMO_ENCRYPT_TYPE": "md5"}},
+		{name: "legacy writes with kms", env: map[string]string{"MNEMO_ENCRYPT_TYPE": "kms"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, key := range []string{"MNEMO_ENV", "APP_ENV", "MNEMO_ENCRYPT_TYPE", "MNEMO_ENCRYPT_WRITE_FORMAT", "MNEMO_ALLOW_PLAINTEXT_SECRETS"} {
+				t.Setenv(key, "")
+			}
+			t.Setenv("MNEMO_DSN", "test-dsn")
+			for key, value := range tt.env {
+				t.Setenv(key, value)
+			}
+			// Load must succeed in every case: migrate-secrets depends on it.
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if got := cfg.WritesPlaintextSecrets(); got != tt.wantPlaintext {
+				t.Fatalf("WritesPlaintextSecrets = %v, want %v", got, tt.wantPlaintext)
+			}
+			err = cfg.CheckSecretStorage()
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("CheckSecretStorage error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err != nil {
+				for _, want := range []string{"MNEMO_ENCRYPT_WRITE_FORMAT=enc_v1", "MNEMO_ALLOW_PLAINTEXT_SECRETS=true"} {
+					if !strings.Contains(err.Error(), want) {
+						t.Fatalf("CheckSecretStorage error %q does not mention %s", err, want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestLoad_AllowPlaintextSecretsRefusesUnreadableValue(t *testing.T) {
+	t.Setenv("MNEMO_DSN", "test-dsn")
+	t.Setenv("MNEMO_ALLOW_PLAINTEXT_SECRETS", "yes please")
+
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MNEMO_ALLOW_PLAINTEXT_SECRETS") {
+		t.Fatalf("Load error = %v, want one naming MNEMO_ALLOW_PLAINTEXT_SECRETS", err)
+	}
+}
+
 func TestLoad_RecallRequestBudgetDefaults(t *testing.T) {
 	t.Setenv("MNEMO_DSN", "test-dsn")
 

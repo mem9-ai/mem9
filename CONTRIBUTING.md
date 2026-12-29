@@ -18,7 +18,9 @@ go build ./cmd/mnemo-server
 # Apply schema
 mysql -h <host> -P <port> -u <user> -p < schema.sql
 
-# Run
+# Run (create keyring.json first: see "Create A Keyring" in README.md)
+export MNEMO_SPACE_CREDENTIAL_KEYRING_FILE="/secure/path/keyring.json"
+export MNEMO_ENCRYPT_WRITE_FORMAT=enc_v1
 export MNEMO_DSN="user:pass@tcp(host:port)/mnemos?parseTime=true"
 go run ./cmd/mnemo-server
 

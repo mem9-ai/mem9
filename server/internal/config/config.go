@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/qiffang/mnemos/server/internal/credentials"
+	"github.com/qiffang/mnemos/server/internal/encrypt"
 	"github.com/qiffang/mnemos/server/internal/runtimeusage"
 	"github.com/qiffang/mnemos/server/internal/secrets"
 )
@@ -124,13 +125,17 @@ type Config struct {
 	// or migrate all tenant passwords manually.
 	//
 	// Supported types:
-	//   - "plain": No encryption (default, backward compatible)
+	//   - "plain": No encryption (default). The server only starts with it when
+	//     EncryptWriteFormat is "enc_v1" or AllowPlaintextSecrets is set.
 	//   - "md5": AES-GCM encryption with MD5-derived key
 	//   - "kms": AWS KMS encryption
 	EncryptType string
 	// EncryptWriteFormat controls the format used for newly written control-plane
 	// secrets. Readers always support both legacy and enc_v1 values.
-	EncryptWriteFormat    string
+	EncryptWriteFormat string
+	// AllowPlaintextSecrets lets the server start although it would store new
+	// control-plane secrets unencrypted. See CheckSecretStorage.
+	AllowPlaintextSecrets bool
 	SpaceCredentialWrites credentials.WriteMode
 	// EncryptKey is the encryption key or KMS key ID.
 	// For "md5": the key string used to derive the AES key.
@@ -221,6 +226,11 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	allowPlaintextSecrets, err := envBoolStrict("MNEMO_ALLOW_PLAINTEXT_SECRETS", false)
+	if err != nil {
+		return nil, err
+	}
+
 	env := strings.ToLower(strings.TrimSpace(envOr("MNEMO_ENV", envOr("APP_ENV", "development"))))
 	cfg := &Config{
 		Port:                             envOr("MNEMO_PORT", "8080"),
@@ -283,6 +293,7 @@ func Load() (*Config, error) {
 		EncryptType:                      envOr("MNEMO_ENCRYPT_TYPE", "plain"),
 		SpaceCredentialWrites:            credentials.WriteMode(envOr("MNEMO_SPACE_CREDENTIAL_WRITES", string(credentials.WriteLegacy))),
 		EncryptWriteFormat:               envOr("MNEMO_ENCRYPT_WRITE_FORMAT", secrets.WriteFormatLegacy),
+		AllowPlaintextSecrets:            allowPlaintextSecrets,
 		EncryptKey:                       os.Getenv("MNEMO_ENCRYPT_KEY"),
 		DebugLLM:                         envBool("MNEMO_DEBUG_LLM", false),
 		ClusterBlacklist:                 parseClusterBlacklist(os.Getenv("MNEMO_CLUSTER_BLACKLIST")),
@@ -390,6 +401,25 @@ func Load() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// WritesPlaintextSecrets reports whether new control-plane secrets, such as
+// tenant database passwords, would be stored unencrypted.
+func (c *Config) WritesPlaintextSecrets() bool {
+	return c.EncryptWriteFormat != secrets.WriteFormatEncV1 && encrypt.Type(c.EncryptType).IsPlain()
+}
+
+// CheckSecretStorage refuses plaintext secret writes unless they are explicitly
+// allowed. It is separate from Load because migrate-secrets shares that config
+// and must still be able to inspect a deployment that has not moved yet.
+func (c *Config) CheckSecretStorage() error {
+	if !c.WritesPlaintextSecrets() || c.AllowPlaintextSecrets {
+		return nil
+	}
+	return fmt.Errorf("control-plane secrets, including tenant database passwords, would be stored in plaintext: " +
+		"set MNEMO_ENCRYPT_WRITE_FORMAT=enc_v1 and add secret_field_kids to the keyring (existing plaintext values stay readable), " +
+		"or set MNEMO_ALLOW_PLAINTEXT_SECRETS=true to accept plaintext storage; " +
+		"do not change MNEMO_ENCRYPT_TYPE on a deployment that already has tenants")
 }
 
 func defaultCORSAllowedOrigins(env string) string {

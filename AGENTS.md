@@ -64,7 +64,8 @@ cd site && npm run build
 # CLI build
 cd cli && go build -o mnemo .
 
-# Run server locally
+# Run server locally (also needs MNEMO_SPACE_CREDENTIAL_KEYRING_FILE and
+# MNEMO_ENCRYPT_WRITE_FORMAT=enc_v1; see "Create A Keyring" in README.md)
 cd server && MNEMO_DSN="user:pass@tcp(host:4000)/db?parseTime=true" go run ./cmd/mnemo-server
 # Run server locally with auto-restart on server code changes
 MNEMO_DSN="user:pass@tcp(host:4000)/db?parseTime=true" make dev
