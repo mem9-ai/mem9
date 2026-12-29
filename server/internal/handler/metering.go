@@ -24,6 +24,14 @@ func (s *Server) afterSuccessfulIngest(auth *domain.AuthInfo, svc resolvedSvc, w
 	s.recordIngestMetering(auth, svc)
 }
 
+func (s *Server) afterSuccessfulWriteLater(auth *domain.AuthInfo, svc resolvedSvc, written int64) {
+	s.background.Go("write stats", func(context.Context) { s.afterSuccessfulWrite(auth, svc, written) })
+}
+
+func (s *Server) afterSuccessfulIngestLater(auth *domain.AuthInfo, svc resolvedSvc, written int64) {
+	s.background.Go("write stats", func(context.Context) { s.afterSuccessfulIngest(auth, svc, written) })
+}
+
 func (s *Server) recordRecallMetering(auth *domain.AuthInfo) {
 	if s == nil || s.metering == nil || auth == nil {
 		return

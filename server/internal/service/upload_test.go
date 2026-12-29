@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -579,6 +580,30 @@ func TestUploadWorkerKeepsTheFileWhenTheTenantPoolIsFull(t *testing.T) {
 	}
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("the uploaded file is gone: %v", err)
+	}
+}
+
+func TestUploadWorkerStopPausesAnImportBetweenParts(t *testing.T) {
+	repo := &uploadTaskStatusRepo{}
+	worker := NewUploadWorker(repo, nil, nil, nil, nil, "", 0, 0, false, ModeSmart, nil, 1, nil, nil)
+	task := domain.UploadTask{TaskID: "task-a"}
+	if worker.stopping(slog.Default(), task, 1, 3) {
+		t.Fatal("the worker stops without Stop")
+	}
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(context.Background()) }()
+	worker.Stop()
+	worker.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run() did not return after Stop()")
+	}
+	if !worker.stopping(slog.Default(), task, 1, 3) || repo.status != "" {
+		t.Fatalf("paused import: status written = %q", repo.status)
 	}
 }
 

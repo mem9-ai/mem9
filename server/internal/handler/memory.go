@@ -183,7 +183,7 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 			}
 			s.recordIngestMetering(auth, svc)
 			s.enqueueMemoryAddedIDWebhooks(syncCtx, auth, svc, writeChainSource, chainAuth, result)
-			go s.afterSuccessfulWrite(auth, svc, written)
+			s.afterSuccessfulWriteLater(auth, svc, written)
 			respond(w, http.StatusOK, statusResponseWithRuntimeNotice("ok", s.runtimeResponseNotice(r.Context(), auth)))
 		} else {
 			var lease *runtimeusage.OperationLease
@@ -195,10 +195,11 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			go func(lease *runtimeusage.OperationLease) {
-				ctx, cancel := context.WithTimeout(context.Background(), acceptedWriteTimeout)
+			s.background.Go("accepted message ingest", func(ctx context.Context) {
+				ctx, cancel := context.WithTimeout(ctx, acceptedWriteTimeout)
 				defer cancel()
 				result, err := s.ingestMessages(ctx, auth, svc, ingestReq, chainAuth)
+				err = interruptedWriteError(ctx, result, err)
 				if err != nil {
 					if s.runtimeUsageEnabled() {
 						s.afterRuntimeUsageMemoryCreateFailure(r.Context(), lease, err)
@@ -235,7 +236,7 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 				}
 				s.enqueueMemoryAddedIDWebhooks(context.Background(), auth, svc, writeChainSource, chainAuth, result)
 				s.afterSuccessfulIngest(auth, svc, written)
-			}(lease)
+			})
 			respond(w, http.StatusAccepted, statusResponseWithRuntimeNotice("accepted", s.runtimeResponseNotice(r.Context(), auth)))
 		}
 		return
@@ -316,7 +317,7 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 			finalized = true
 		}
 		s.enqueueMemoryAddedWebhook(r.Context(), auth, writeChainSource, chainAuth, mem)
-		go s.afterSuccessfulWrite(auth, svc, int64(written))
+		s.afterSuccessfulWriteLater(auth, svc, int64(written))
 		respond(w, http.StatusCreated, memoryResponseWithRuntimeNotice(mem, s.runtimeResponseNotice(r.Context(), auth)))
 		return
 	}
@@ -379,7 +380,7 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 				finalized = true
 			}
 			s.enqueueMemoryAddedIDWebhooks(r.Context(), auth, svc, writeChainSource, chainAuth, result)
-			go s.afterSuccessfulWrite(auth, svc, written)
+			s.afterSuccessfulWriteLater(auth, svc, written)
 			respond(w, http.StatusOK, statusResponseWithRuntimeNotice("ok", s.runtimeResponseNotice(r.Context(), auth)))
 			return
 		}
@@ -413,7 +414,7 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 			finalized = true
 		}
 		s.enqueueMemoryAddedWebhook(r.Context(), auth, writeChainSource, chainAuth, mem)
-		go s.afterSuccessfulWrite(auth, svc, int64(written))
+		s.afterSuccessfulWriteLater(auth, svc, int64(written))
 		respond(w, http.StatusOK, statusResponseWithRuntimeNotice("ok", s.runtimeResponseNotice(r.Context(), auth)))
 	} else {
 		var lease *runtimeusage.OperationLease
@@ -426,12 +427,14 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		routingTargets := chainRoutingTargets(chainAuth)
-		go func(auth, chainAuth *domain.AuthInfo, lease *runtimeusage.OperationLease, agentName, actorAgentID, appID, sessionID, content string, tags []string, metadata json.RawMessage, routingTargets []service.RoutingTarget) {
+		agentName, actorAgentID, sessionID := auth.AgentName, agentID, req.SessionID
+		s.background.Go("accepted content write", func(ctx context.Context) {
 			// s.persistContentSession(context.Background(), auth, svc, sessionID, actorAgentID, content, metadata)
-			ctx, cancel := context.WithTimeout(context.Background(), acceptedWriteTimeout)
+			ctx, cancel := context.WithTimeout(ctx, acceptedWriteTimeout)
 			defer cancel()
 			if len(routingTargets) > 0 && svc.ingest.HasLLM() {
 				result, err := s.createSmartContentWithRouting(ctx, chainAuth, svc, routingTargets, agentName, actorAgentID, appID, sessionID, content, tags, metadata)
+				err = interruptedWriteError(ctx, result, err)
 				if err != nil {
 					if s.runtimeUsageEnabled() {
 						s.afterRuntimeUsageMemoryCreateFailure(r.Context(), lease, err)
@@ -469,6 +472,9 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			mem, written, err := svc.memory.Create(ctx, actorAgentID, appID, content, tags, metadata)
+			if err == nil && written == 0 && ctx.Err() != nil {
+				err = ctx.Err()
+			}
 			if err != nil {
 				if s.runtimeUsageEnabled() {
 					s.afterRuntimeUsageMemoryCreateFailure(r.Context(), lease, err)
@@ -499,10 +505,20 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 			}
 			s.enqueueMemoryAddedWebhook(context.Background(), auth, writeChainSource, chainAuth, mem)
 			s.afterSuccessfulWrite(auth, svc, int64(written))
-		}(auth, chainAuth, lease, auth.AgentName, agentID, appID, req.SessionID, content, tags, metadata, routingTargets)
+		})
 
 		respond(w, http.StatusAccepted, statusResponseWithRuntimeNotice("accepted", s.runtimeResponseNotice(r.Context(), auth)))
 	}
+}
+
+// interruptedWriteError reports an accepted write as failed when its context ended
+// before it changed anything. The pipeline turns some errors into warnings, and a
+// write that did nothing must release its reservation, not commit it.
+func interruptedWriteError(ctx context.Context, result *service.IngestResult, err error) error {
+	if err == nil && ctx.Err() != nil && (result == nil || result.MemoriesChanged == 0) {
+		return ctx.Err()
+	}
+	return err
 }
 
 // ingestMessages runs the full ingest pipeline: optional BulkCreate → ExtractPhase1 → optional PatchTags + ReconcilePhase2.
@@ -1406,7 +1422,7 @@ func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
 			}
 			finalized = true
 		}
-		go s.afterSuccessfulWrite(target.nodeAuth, target.svc, 1)
+		s.afterSuccessfulWriteLater(target.nodeAuth, target.svc, 1)
 		w.Header().Set("ETag", strconv.Itoa(mem.Version))
 		respond(w, http.StatusOK, mem)
 		return
@@ -1452,7 +1468,7 @@ func (s *Server) updateMemory(w http.ResponseWriter, r *http.Request) {
 		finalized = true
 	}
 
-	go s.afterSuccessfulWrite(auth, svc, 1)
+	s.afterSuccessfulWriteLater(auth, svc, 1)
 	w.Header().Set("ETag", strconv.Itoa(mem.Version))
 	respond(w, http.StatusOK, mem)
 }
@@ -1510,7 +1526,7 @@ func (s *Server) deleteMemory(w http.ResponseWriter, r *http.Request) {
 		if deleted > 0 {
 			s.enqueueMemoryDeletedWebhook(r.Context(), target.nodeAuth, target.source, auth, id, auth.AgentName)
 		}
-		go s.afterSuccessfulWrite(target.nodeAuth, target.svc, 0)
+		s.afterSuccessfulWriteLater(target.nodeAuth, target.svc, 0)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -1565,7 +1581,7 @@ func (s *Server) deleteMemory(w http.ResponseWriter, r *http.Request) {
 	if deleted > 0 {
 		s.enqueueMemoryDeletedWebhook(r.Context(), auth, nil, nil, id, auth.AgentName)
 	}
-	go s.afterSuccessfulWrite(auth, svc, 0)
+	s.afterSuccessfulWriteLater(auth, svc, 0)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1643,7 +1659,7 @@ func (s *Server) batchDeleteMemories(w http.ResponseWriter, r *http.Request) {
 				for _, id := range webhookDeleteIDs {
 					s.enqueueMemoryDeletedWebhook(r.Context(), group.target.nodeAuth, group.target.source, auth, id, auth.AgentName)
 				}
-				go s.afterSuccessfulWrite(group.target.nodeAuth, group.target.svc, 0)
+				s.afterSuccessfulWriteLater(group.target.nodeAuth, group.target.svc, 0)
 			}
 			deleted += groupDeleted
 		}
@@ -1714,7 +1730,7 @@ func (s *Server) batchDeleteMemories(w http.ResponseWriter, r *http.Request) {
 			s.enqueueMemoryDeletedWebhook(r.Context(), auth, nil, nil, id, auth.AgentName)
 		}
 	}
-	go s.afterSuccessfulWrite(auth, svc, 0)
+	s.afterSuccessfulWriteLater(auth, svc, 0)
 	respond(w, http.StatusOK, map[string]any{
 		"deleted": deleted,
 	})
@@ -1814,7 +1830,7 @@ func (s *Server) bulkCreateMemories(w http.ResponseWriter, r *http.Request) {
 		finalized = true
 	}
 
-	go s.afterSuccessfulIngest(auth, svc, int64(len(memories)))
+	s.afterSuccessfulIngestLater(auth, svc, int64(len(memories)))
 	respond(w, http.StatusCreated, map[string]any{
 		"ok":       true,
 		"memories": memories,

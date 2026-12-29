@@ -21,7 +21,14 @@ type Config struct {
 	DSN       string
 	RateLimit float64
 	RateBurst int
-	Env       string
+
+	// ShutdownTimeout bounds everything between the stop signal and the exit. It
+	// must be shorter than the grace period of the process supervisor.
+	// ShutdownDelay is how long the server keeps accepting requests after the
+	// signal, while load balancers still send some.
+	ShutdownTimeout time.Duration
+	ShutdownDelay   time.Duration
+	Env             string
 
 	ProvisionRatePerMinute float64
 	ProvisionRateBurst     int
@@ -231,6 +238,18 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 
+	shutdownTimeout, err := envDurationStrict("MNEMO_SHUTDOWN_TIMEOUT", 25*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	shutdownDelay, err := envDurationStrict("MNEMO_SHUTDOWN_DELAY", 3*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if shutdownDelay < 0 || shutdownTimeout < 10*time.Second || shutdownDelay > shutdownTimeout/2 {
+		return nil, fmt.Errorf("MNEMO_SHUTDOWN_TIMEOUT must be at least 10s, and MNEMO_SHUTDOWN_DELAY between 0 and half of it")
+	}
+
 	env := strings.ToLower(strings.TrimSpace(envOr("MNEMO_ENV", envOr("APP_ENV", "development"))))
 	cfg := &Config{
 		Port:                             envOr("MNEMO_PORT", "8080"),
@@ -268,6 +287,8 @@ func Load() (*Config, error) {
 		ChainRecallStopScore:             envFloat("MNEMO_CHAIN_RECALL_STOP_SCORE", 0.8),
 		RecallRequestTimeout:             recallRequestTimeout,
 		RecallResponseReserve:            recallResponseReserve,
+		ShutdownTimeout:                  shutdownTimeout,
+		ShutdownDelay:                    shutdownDelay,
 		UploadDir:                        envOr("MNEMO_UPLOAD_DIR", "./uploads"),
 		FTSEnabled:                       envBool("MNEMO_FTS_ENABLED", false),
 		WorkerConcurrency:                envInt("MNEMO_WORKER_CONCURRENCY", 5),

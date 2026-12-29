@@ -120,6 +120,8 @@ type UploadWorker struct {
 	encryptor    encrypt.Encryptor
 	activity     *ActivityTracker
 	ingestOpts   []IngestOption
+	stop         chan struct{}
+	stopOnce     sync.Once
 }
 
 // NewUploadWorker creates a new UploadWorker.
@@ -163,6 +165,24 @@ func NewUploadWorker(
 		encryptor:    encryptor,
 		activity:     activity,
 		ingestOpts:   append([]IngestOption(nil), ingestOptions...),
+		stop:         make(chan struct{}),
+	}
+}
+
+// Stop makes Run return once the parts that are being imported are done. An import
+// with parts left keeps its progress and its file, and goes on after a restart.
+func (w *UploadWorker) Stop() {
+	w.stopOnce.Do(func() { close(w.stop) })
+}
+
+// stopping reports whether Stop was called. It logs the import that pauses.
+func (w *UploadWorker) stopping(logger *slog.Logger, task domain.UploadTask, done, total int) bool {
+	select {
+	case <-w.stop:
+		logger.Info("upload task paused by shutdown", "task_id", task.TaskID, "done_chunks", done, "total_chunks", total)
+		return true
+	default:
+		return false
 	}
 }
 
@@ -190,7 +210,14 @@ func (w *UploadWorker) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-w.stop:
+			return nil
 		case <-ticker.C:
+			select {
+			case <-w.stop: // Both were ready.
+				return nil
+			default:
+			}
 			tasks, err := w.tasks.FetchPending(ctx, w.concurrency)
 			if err != nil {
 				logger.Error("fetch pending upload tasks failed", "err", err)
@@ -318,6 +345,9 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 			if i < doneChunks {
 				continue // Already processed before crash
 			}
+			if w.stopping(logger, task, i, len(chunks)) {
+				return nil
+			}
 			// Checkpoint: mark this chunk as "in progress" before doing work.
 			// On crash, replay will skip chunks where done_chunks > i.
 			if err := w.tasks.UpdateProgress(taskCtx, task.TaskID, i+1); err != nil {
@@ -373,6 +403,9 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 			if batchIdx < doneChunks {
 				batchIdx++
 				continue // Already processed before crash
+			}
+			if w.stopping(logger, task, batchIdx, totalBatches) {
+				return nil
 			}
 			// Checkpoint: mark this batch as "in progress" before doing work.
 			if err := w.tasks.UpdateProgress(taskCtx, task.TaskID, batchIdx+1); err != nil {

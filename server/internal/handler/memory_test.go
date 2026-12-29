@@ -40,6 +40,7 @@ type testMemoryRepo struct {
 	createCalls           []*domain.Memory
 	bulkCreateCalls       int
 	bulkCreateHook        func(context.Context)
+	createHook            func(context.Context) error
 	updateCalls           []*domain.Memory
 	vectorSearchResults   []domain.Memory
 	searchCalls           int
@@ -69,7 +70,12 @@ type testMemoryRepo struct {
 	countStatsCalls       int
 }
 
-func (m *testMemoryRepo) Create(_ context.Context, mem *domain.Memory) error {
+func (m *testMemoryRepo) Create(ctx context.Context, mem *domain.Memory) error {
+	if m.createHook != nil {
+		if err := m.createHook(ctx); err != nil {
+			return err
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.createCalls = append(m.createCalls, mem)
