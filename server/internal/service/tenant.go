@@ -91,13 +91,14 @@ func (s *TenantService) WithClaimURLEncryptor(enc encrypt.Encryptor) *TenantServ
 }
 
 // RevokeSpaceKey invalidates access without dropping stored data or billing references.
-func (s *TenantService) RevokeSpaceKey(ctx context.Context, apiKey string) error {
+// It returns the tenant ID whenever the key resolved, even if revocation failed.
+func (s *TenantService) RevokeSpaceKey(ctx context.Context, apiKey string) (string, error) {
 	apiKey = strings.TrimSpace(apiKey)
 	if apiKey == "" || strings.HasPrefix(apiKey, domain.ChainKeyPrefix) {
-		return &domain.ValidationError{Field: "X-API-Key", Message: "expected a Space key"}
+		return "", &domain.ValidationError{Field: "X-API-Key", Message: "expected a Space key"}
 	}
 	if s.credentials == nil {
-		return errors.New("space credential store unavailable")
+		return "", errors.New("space credential store unavailable")
 	}
 	return s.credentials.Revoke(ctx, apiKey)
 }

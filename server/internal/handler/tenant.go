@@ -22,6 +22,12 @@ var allowedUTMKeys = map[string]struct{}{
 	"utm_content":  {},
 }
 
+const maxRevokedByUserIDBytes = 255
+
+type revokeSpaceKeyRequest struct {
+	RevokedByUserID string `json:"revoked_by_user_id,omitempty"`
+}
+
 type provisionResponse struct {
 	ID string `json:"id"`
 }
@@ -42,15 +48,46 @@ func (s *Server) revokeSpaceKey(w http.ResponseWriter, r *http.Request) {
 		respondError(w, http.StatusUnauthorized, "invalid service credential")
 		return
 	}
-	if len(r.Header.Values("X-API-Key")) != 1 {
-		respondError(w, http.StatusBadRequest, "expected one Space key")
-		return
-	}
-	if err := s.tenant.RevokeSpaceKey(r.Context(), r.Header.Get("X-API-Key")); err != nil {
+	var req revokeSpaceKeyRequest
+	tenantID, err := s.revokeSpace(r, &req)
+	s.logSpaceRevocation(r, req.RevokedByUserID, tenantID, err)
+	if err != nil {
 		s.handleError(r.Context(), w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) revokeSpace(r *http.Request, req *revokeSpaceKeyRequest) (string, error) {
+	if len(r.Header.Values("X-API-Key")) != 1 {
+		return "", &domain.ValidationError{Field: "X-API-Key", Message: "expected one Space key"}
+	}
+	if err := decodeOptional(r, req); err != nil {
+		return "", err
+	}
+	if len(req.RevokedByUserID) > maxRevokedByUserIDBytes {
+		req.RevokedByUserID = ""
+		return "", &domain.ValidationError{Field: "revoked_by_user_id", Message: "too long"}
+	}
+	return s.tenant.RevokeSpaceKey(r.Context(), r.Header.Get("X-API-Key"))
+}
+
+// logSpaceRevocation writes the audit record of a revocation attempt that
+// presented the service credential. The user ID is what the caller reported.
+func (s *Server) logSpaceRevocation(r *http.Request, userID, tenantID string, err error) {
+	level, outcome := slog.LevelInfo, "succeeded"
+	if err != nil {
+		level, outcome = slog.LevelWarn, "failed"
+	}
+	attrs := []slog.Attr{
+		slog.String("outcome", outcome),
+		slog.String("tenant", logsafe.TenantID(tenantID)),
+		slog.String("revoked_by_user_id", userID),
+	}
+	if err != nil {
+		attrs = append(attrs, slog.Any("err", logsafe.Error(err, tenantID, strings.TrimSpace(r.Header.Get("X-API-Key")))))
+	}
+	s.logger.LogAttrs(r.Context(), level, "space revocation", attrs...)
 }
 
 func (s *Server) provisionMem9s(w http.ResponseWriter, r *http.Request) {

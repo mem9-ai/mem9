@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -29,6 +30,7 @@ import (
 	"github.com/qiffang/mnemos/server/internal/domain"
 	"github.com/qiffang/mnemos/server/internal/encrypt"
 	"github.com/qiffang/mnemos/server/internal/handler"
+	"github.com/qiffang/mnemos/server/internal/logsafe"
 	"github.com/qiffang/mnemos/server/internal/middleware"
 	"github.com/qiffang/mnemos/server/internal/repository"
 	"github.com/qiffang/mnemos/server/internal/runtimeusage"
@@ -324,22 +326,41 @@ func TestCredentialMappings(t *testing.T) {
 	if _, err := store.ResolveReference(ctx, credentials.SpaceKeyVersion, mapping.ID, fresh); err == nil {
 		t.Fatal("resolved a reference for the wrong tenant")
 	}
-	revoke := func(candidate string, want int) {
+	var auditLogs bytes.Buffer
+	revokeRouter := handler.NewServer(svc, nil, "", nil, nil, "", false, service.IngestMode(""), "tidb", slog.New(slog.NewJSONHandler(&auditLogs, nil))).
+		WithSpaceRevokeSecret("test-revoke").
+		Router(pass, pass, pass, pass)
+	revoke := func(candidate, wantTenant string, want int) {
 		t.Helper()
-		r := httptest.NewRequest(http.MethodPost, "/internal/v1/spaces/revoke", nil)
+		auditLogs.Reset()
+		r := httptest.NewRequest(http.MethodPost, "/internal/v1/spaces/revoke", strings.NewReader(`{"revoked_by_user_id":"user-1"}`))
 		r.Header.Set("Authorization", "Bearer test-revoke")
 		r.Header.Set("X-API-Key", candidate)
 		w := httptest.NewRecorder()
-		router.ServeHTTP(w, r)
+		revokeRouter.ServeHTTP(w, r)
 		if w.Code != want || strings.Contains(w.Body.String(), candidate) {
 			t.Fatalf("unexpected revocation response, status %d", w.Code)
 		}
+		var record struct {
+			Msg     string `json:"msg"`
+			Outcome string `json:"outcome"`
+			Tenant  string `json:"tenant"`
+			UserID  string `json:"revoked_by_user_id"`
+		}
+		must(t, json.NewDecoder(bytes.NewReader(auditLogs.Bytes())).Decode(&record))
+		wantOutcome := "failed"
+		if want == http.StatusNoContent {
+			wantOutcome = "succeeded"
+		}
+		if record.Msg != "space revocation" || record.Outcome != wantOutcome || record.Tenant != logsafe.TenantID(wantTenant) || record.UserID != "user-1" || strings.Contains(auditLogs.String(), candidate) {
+			t.Fatalf("unexpected audit record for status %d", w.Code)
+		}
 	}
-	revoke(tenantID, http.StatusNotFound)
-	revoke(chainKey, http.StatusBadRequest)
+	revoke(tenantID, "", http.StatusNotFound)
+	revoke(chainKey, "", http.StatusBadRequest)
 	assertAuth(key, tenantID)
-	revoke(key, http.StatusNoContent)
-	revoke(key, http.StatusNoContent)
+	revoke(key, tenantID, http.StatusNoContent)
+	revoke(key, tenantID, http.StatusNoContent)
 	replace(key, http.StatusNotFound)
 	nodes, err = chains.ListNodes(ctx, chain)
 	must(t, err)
@@ -393,7 +414,10 @@ func TestCredentialMappings(t *testing.T) {
 	db.SetMaxOpenConns(3)
 	results := make(chan error, 2)
 	for _, raw := range []string{old, unmapped} {
-		go func() { results <- store.Revoke(ctx, raw) }()
+		go func() {
+			_, err := store.Revoke(ctx, raw)
+			results <- err
+		}()
 	}
 	for range 2 {
 		must(t, <-results)
@@ -407,9 +431,9 @@ func TestCredentialMappings(t *testing.T) {
 		t.Fatal("concurrent deletes damaged the remaining Chain")
 	}
 	request(t, api, http.MethodGet, "/", chainKey, http.StatusOK)
-	revoke(unmapped, http.StatusNoContent)
+	revoke(unmapped, unmapped, http.StatusNoContent)
 	request(t, pathAPI, http.MethodGet, "/"+unmapped, "", http.StatusForbidden)
-	revoke(old, http.StatusNoContent)
+	revoke(old, old, http.StatusNoContent)
 	request(t, api, http.MethodGet, "/", old, http.StatusBadRequest)
 	request(t, pathAPI, http.MethodGet, "/"+old, "", http.StatusForbidden)
 	// A lost response must not strand a billable Chain in Console. Only
