@@ -515,7 +515,7 @@ func (s *Server) createMemory(w http.ResponseWriter, r *http.Request) {
 // before it changed anything. The pipeline turns some errors into warnings, and a
 // write that did nothing must release its reservation, not commit it.
 func interruptedWriteError(ctx context.Context, result *service.IngestResult, err error) error {
-	if err == nil && ctx.Err() != nil && (result == nil || result.MemoriesChanged == 0) {
+	if err == nil && ctx.Err() != nil && (result == nil || result.MemoriesChanged == 0 && len(result.Changes) == 0) {
 		return ctx.Err()
 	}
 	return err

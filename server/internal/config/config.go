@@ -246,8 +246,9 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if shutdownDelay < 0 || shutdownTimeout < 10*time.Second || shutdownDelay > shutdownTimeout/2 {
-		return nil, fmt.Errorf("MNEMO_SHUTDOWN_TIMEOUT must be at least 10s, and MNEMO_SHUTDOWN_DELAY between 0 and half of it")
+	// 8 seconds go to canceled work and to closing; leave some for running work.
+	if shutdownDelay < 0 || shutdownTimeout-shutdownDelay < 10*time.Second {
+		return nil, fmt.Errorf("MNEMO_SHUTDOWN_DELAY must not be negative, and MNEMO_SHUTDOWN_TIMEOUT must be at least 10s longer")
 	}
 
 	env := strings.ToLower(strings.TrimSpace(envOr("MNEMO_ENV", envOr("APP_ENV", "development"))))

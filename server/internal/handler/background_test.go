@@ -117,6 +117,7 @@ func TestInterruptedWriteThatChangedNothingIsAFailure(t *testing.T) {
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
 	changed := &service.IngestResult{MemoriesChanged: 1, Warnings: 2}
+	deleted := &service.IngestResult{Changes: []service.MemoryChange{{Type: service.MemoryChangeDelete, MemoryID: "memory-1"}}, Warnings: 1}
 	warned := &service.IngestResult{Warnings: 2}
 	for name, tt := range map[string]struct {
 		ctx    context.Context
@@ -127,6 +128,7 @@ func TestInterruptedWriteThatChangedNothingIsAFailure(t *testing.T) {
 		"interrupted, no change":  {ended, warned, context.Canceled},
 		"interrupted, no result":  {ended, nil, context.Canceled},
 		"interrupted, has change": {ended, changed, nil},
+		"interrupted, has delete": {ended, deleted, nil},
 	} {
 		if got := interruptedWriteError(tt.ctx, tt.result, nil); got != tt.want {
 			t.Errorf("%s: error = %v, want %v", name, got, tt.want)

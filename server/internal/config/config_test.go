@@ -1101,3 +1101,30 @@ func TestConfig_SpaceChainCreateGateShowsStateButNeverTheSecret(t *testing.T) {
 		t.Fatalf("logged SpaceChainCreateSecretConfigured = %v, want true", got)
 	}
 }
+
+func TestLoadShutdownLimits(t *testing.T) {
+	for name, tt := range map[string]struct {
+		timeout, delay string
+		valid          bool
+	}{
+		"defaults":                      {"", "", true},
+		"shortest without a delay":      {"10s", "0s", true},
+		"no time left for running work": {"10s", "", false},
+		"delay eats the drain":          {"25s", "16s", false},
+		"negative delay":                {"25s", "-1s", false},
+		"not a duration":                {"25", "", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("MNEMO_DSN", "user:pass@tcp(localhost:4000)/db")
+			t.Setenv("MNEMO_SHUTDOWN_TIMEOUT", tt.timeout)
+			t.Setenv("MNEMO_SHUTDOWN_DELAY", tt.delay)
+			cfg, err := Load()
+			if (err == nil) != tt.valid {
+				t.Fatalf("Load() error = %v, want valid = %v", err, tt.valid)
+			}
+			if name == "defaults" && (cfg.ShutdownTimeout != 25*time.Second || cfg.ShutdownDelay != 3*time.Second) {
+				t.Fatalf("defaults = %v, %v", cfg.ShutdownTimeout, cfg.ShutdownDelay)
+			}
+		})
+	}
+}

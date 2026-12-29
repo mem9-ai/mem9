@@ -170,16 +170,14 @@ func NewUploadWorker(
 }
 
 // Stop makes Run return once the parts that are being imported are done. An import
-// with parts left keeps its progress and its file, and goes on after a restart.
+// with parts left goes back to the queue with its progress and its file.
 func (w *UploadWorker) Stop() {
 	w.stopOnce.Do(func() { close(w.stop) })
 }
 
-// stopping reports whether Stop was called. It logs the import that pauses.
-func (w *UploadWorker) stopping(logger *slog.Logger, task domain.UploadTask, done, total int) bool {
+func (w *UploadWorker) stopping() bool {
 	select {
 	case <-w.stop:
-		logger.Info("upload task paused by shutdown", "task_id", task.TaskID, "done_chunks", done, "total_chunks", total)
 		return true
 	default:
 		return false
@@ -213,10 +211,8 @@ func (w *UploadWorker) Run(ctx context.Context) error {
 		case <-w.stop:
 			return nil
 		case <-ticker.C:
-			select {
-			case <-w.stop: // Both were ready.
+			if w.stopping() { // Both were ready.
 				return nil
-			default:
 			}
 			tasks, err := w.tasks.FetchPending(ctx, w.concurrency)
 			if err != nil {
@@ -345,8 +341,8 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 			if i < doneChunks {
 				continue // Already processed before crash
 			}
-			if w.stopping(logger, task, i, len(chunks)) {
-				return nil
+			if w.stopping() {
+				return w.pauseTask(ctx, task, i, len(chunks), logger)
 			}
 			// Checkpoint: mark this chunk as "in progress" before doing work.
 			// On crash, replay will skip chunks where done_chunks > i.
@@ -404,8 +400,8 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 				batchIdx++
 				continue // Already processed before crash
 			}
-			if w.stopping(logger, task, batchIdx, totalBatches) {
-				return nil
+			if w.stopping() {
+				return w.pauseTask(ctx, task, batchIdx, totalBatches, logger)
 			}
 			// Checkpoint: mark this batch as "in progress" before doing work.
 			if err := w.tasks.UpdateProgress(taskCtx, task.TaskID, batchIdx+1); err != nil {
@@ -504,6 +500,16 @@ func (w *UploadWorker) ensureRuntimeSchema(ctx context.Context, db *sql.DB) erro
 	default:
 		return fmt.Errorf("unsupported backend %q", backend)
 	}
+}
+
+// pauseTask puts an import back into the queue because the process stops. Its done
+// parts are recorded already, so the next worker goes on after them.
+func (w *UploadWorker) pauseTask(ctx context.Context, task domain.UploadTask, done, total int, logger *slog.Logger) error {
+	if err := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskPending, ""); err != nil {
+		return fmt.Errorf("requeue import paused by shutdown: %w", err)
+	}
+	logger.Info("upload task paused by shutdown", "task_id", task.TaskID, "done_chunks", done, "total_chunks", total)
+	return nil
 }
 
 func (w *UploadWorker) requeueTask(ctx context.Context, task domain.UploadTask, err error, logger *slog.Logger) error {
