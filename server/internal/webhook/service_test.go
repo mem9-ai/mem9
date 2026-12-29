@@ -1,8 +1,11 @@
 package webhook
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -258,4 +261,65 @@ func (s *fakeStore) MarkDeliveryDelivered(context.Context, string, int) error { 
 
 func (s *fakeStore) MarkDeliveryFailedAttempt(context.Context, string, bool, time.Time, *int, string) error {
 	return nil
+}
+
+type cancelDeliveryStore struct {
+	fakeStore
+	fetchErr func() error
+}
+
+func (s *cancelDeliveryStore) FetchDueDeliveries(context.Context, int) ([]DeliveryJob, error) {
+	return nil, s.fetchErr()
+}
+
+func TestDispatcherRunTreatsWrappedCancelAsGracefulShutdown(t *testing.T) {
+	t.Run("shutdown context canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var logs bytes.Buffer
+		store := &cancelDeliveryStore{
+			fetchErr: func() error {
+				cancel()
+				return fmt.Errorf("begin webhook delivery claim: %w", context.Canceled)
+			},
+		}
+		d := NewDispatcher(store, nil, DispatcherConfig{
+			PollInterval: time.Millisecond,
+			BatchSize:    1,
+			Timeout:      time.Second,
+			MaxAttempts:  1,
+		}, slog.New(slog.NewTextHandler(&logs, nil)))
+		if err := d.Run(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if strings.Contains(logs.String(), "webhook dispatcher drain failed") {
+			t.Fatalf("unexpected warn log on graceful shutdown: %s", logs.String())
+		}
+	})
+
+	t.Run("unexpected cancel while context active still logs", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var logs bytes.Buffer
+		calls := 0
+		store := &cancelDeliveryStore{
+			fetchErr: func() error {
+				calls++
+				if calls == 2 {
+					cancel()
+				}
+				return fmt.Errorf("begin webhook delivery claim: %w", context.Canceled)
+			},
+		}
+		d := NewDispatcher(store, nil, DispatcherConfig{
+			PollInterval: time.Millisecond,
+			BatchSize:    1,
+			Timeout:      time.Second,
+			MaxAttempts:  1,
+		}, slog.New(slog.NewTextHandler(&logs, nil)))
+		if err := d.Run(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run() error = %v, want context.Canceled", err)
+		}
+		if !strings.Contains(logs.String(), "webhook dispatcher drain failed") {
+			t.Fatalf("expected warn log for unexpected cancel, got: %s", logs.String())
+		}
+	})
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -173,6 +174,9 @@ func (w *UploadWorker) Run(ctx context.Context) error {
 
 	resetCount, err := w.tasks.ResetProcessing(ctx, defaultTaskTimeout)
 	if err != nil {
+		if errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
+			return nil
+		}
 		return fmt.Errorf("reset processing tasks: %w", err)
 	}
 	if resetCount > 0 {
@@ -189,6 +193,9 @@ func (w *UploadWorker) Run(ctx context.Context) error {
 		case <-ticker.C:
 			tasks, err := w.tasks.FetchPending(ctx, w.concurrency)
 			if err != nil {
+				if errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
+					return nil
+				}
 				logger.Error("fetch pending upload tasks failed", "err", err)
 				continue
 			}

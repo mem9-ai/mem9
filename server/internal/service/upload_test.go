@@ -1,10 +1,12 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -556,4 +558,65 @@ func makeMessages(n int) []IngestMessage {
 		msgs[i] = IngestMessage{Role: "user", Content: "msg"}
 	}
 	return msgs
+}
+
+type cancelUploadTaskRepo struct {
+	uploadTaskStatusRepo
+	fetchErr func() error
+}
+
+func (r *cancelUploadTaskRepo) FetchPending(context.Context, int) ([]domain.UploadTask, error) {
+	return nil, r.fetchErr()
+}
+
+func TestUploadWorkerRunTreatsWrappedCancelAsGracefulShutdown(t *testing.T) {
+	t.Run("shutdown context canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var logs bytes.Buffer
+		repo := &cancelUploadTaskRepo{
+			fetchErr: func() error {
+				cancel()
+				return fmt.Errorf("fetch pending upload tasks: %w", context.Canceled)
+			},
+		}
+		worker := &UploadWorker{
+			tasks:        repo,
+			logger:       slog.New(slog.NewTextHandler(&logs, nil)),
+			pollInterval: time.Millisecond,
+			concurrency:  1,
+		}
+		if err := worker.Run(ctx); err != nil {
+			t.Fatalf("Run() error = %v, want nil", err)
+		}
+		if strings.Contains(logs.String(), "fetch pending upload tasks failed") {
+			t.Fatalf("unexpected error log on graceful shutdown: %s", logs.String())
+		}
+	})
+
+	t.Run("unexpected cancel while context active still logs", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var logs bytes.Buffer
+		calls := 0
+		repo := &cancelUploadTaskRepo{
+			fetchErr: func() error {
+				calls++
+				if calls == 2 {
+					cancel()
+				}
+				return fmt.Errorf("fetch pending upload tasks: %w", context.Canceled)
+			},
+		}
+		worker := &UploadWorker{
+			tasks:        repo,
+			logger:       slog.New(slog.NewTextHandler(&logs, nil)),
+			pollInterval: time.Millisecond,
+			concurrency:  1,
+		}
+		if err := worker.Run(ctx); err != nil {
+			t.Fatalf("Run() error = %v, want nil", err)
+		}
+		if !strings.Contains(logs.String(), "fetch pending upload tasks failed") {
+			t.Fatalf("expected error log for unexpected cancel, got: %s", logs.String())
+		}
+	})
 }
