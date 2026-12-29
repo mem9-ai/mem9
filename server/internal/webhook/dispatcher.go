@@ -3,6 +3,7 @@ package webhook
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -73,7 +74,10 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 	ticker := time.NewTicker(d.cfg.PollInterval)
 	defer ticker.Stop()
 	for {
-		if err := d.drain(ctx); err != nil && err != context.Canceled {
+		if err := d.drain(ctx); err != nil {
+			if errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.Canceled) {
+				return ctx.Err()
+			}
 			d.logger.WarnContext(ctx, "webhook dispatcher drain failed", "err", err)
 		}
 		select {
