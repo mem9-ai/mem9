@@ -5,7 +5,7 @@
 # COPY . .
 # RUN CGO_ENABLED=0 go build -o /mnemo-server ./cmd/mnemo-server
 
-FROM alpine:3.19
+FROM alpine:3.24
 RUN apk add --no-cache ca-certificates
 COPY ./server/bin/mnemo-server /mnemo-server
 EXPOSE 8080
