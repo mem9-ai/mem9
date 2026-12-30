@@ -109,3 +109,37 @@ func TestCreateTaskLeavesNothingBehindWhenItRefusesAFile(t *testing.T) {
 		t.Fatalf("temporary files left: %v", left)
 	}
 }
+
+func (r *captureUploadTasks) CountLastDay(_ context.Context, _ string, _ domain.FileType) (int, error) {
+	return len(r.tasks), nil
+}
+
+func TestCreateTaskTellsTheDailyLimit(t *testing.T) {
+	repo, dir := &captureUploadTasks{}, t.TempDir()
+	srv := NewServer(nil, repo, dir, nil, nil, "", false, service.ModeSmart, "", slog.Default()).
+		WithImportLimits(service.UploadDailyLimits{Space: 1})
+	for _, want := range []int{http.StatusAccepted, http.StatusTooManyRequests} {
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		file, err := form.CreateFormFile("file", "a.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = file.Write([]byte(`{"memories":[{"content":"a"}]}`))
+		_ = form.WriteField("file_type", "memory")
+		_ = form.Close()
+		req := httptest.NewRequest(http.MethodPost, "/imports", &body)
+		req.Header.Set("Content-Type", form.FormDataContentType())
+		rr := httptest.NewRecorder()
+		srv.createTask(rr, req.WithContext(middleware.WithAuthContext(req.Context(), &domain.AuthInfo{TenantID: "tenant-a"})))
+		if rr.Code != want {
+			t.Fatalf("status = %d: %s, want %d", rr.Code, rr.Body, want)
+		}
+		if want == http.StatusTooManyRequests && (rr.Header().Get("Retry-After") == "" || !strings.Contains(rr.Body.String(), "limit of 1 imports in 24 hours")) {
+			t.Fatalf("headers %v, body %s", rr.Header(), rr.Body)
+		}
+	}
+	if files, _ := filepath.Glob(filepath.Join(dir, "tenant-a", "*.json")); len(files) != 1 {
+		t.Fatalf("files = %v, want only the accepted one", files)
+	}
+}

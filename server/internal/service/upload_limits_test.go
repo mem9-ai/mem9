@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -54,20 +56,25 @@ func TestUploadCheckerRefusesWhatDecodesIntoTooMuch(t *testing.T) {
 		content  string
 		refused  string
 	}{
-		"empty memories":        {domain.FileTypeMemory, manyValues(`{"memories":[`, `{}`, n, `]}`), "JSON values"},
-		"other spelling":        {domain.FileTypeMemory, manyValues(`{"MEMORIES":[`, `{}`, n, `]}`), "JSON values"},
-		"broken at the end":     {domain.FileTypeMemory, manyValues(`{"memories":[`, `{}`, n, ``), "JSON values"},
-		"nested metadata":       {domain.FileTypeMemory, manyValues(`{"memories":[{"content":"a","metadata":{"a":[`, `[]`, n, `]}}]}`), "JSON values"},
-		"empty messages":        {domain.FileTypeSession, manyValues(`{"messages":[`, `{}`, n, `]}`), "JSON values"},
-		"one line of a session": {domain.FileTypeSession, line + manyValues(`{"role":[`, `[]`, n, `]}`), "JSON values"},
-		"too many memories":     {domain.FileTypeMemory, manyValues(`{"memories":[`, `{"content":"a"}`, maxUploadMemories+1, `]}`), "has 10001 memories, the limit is 10000"},
-		"most memories":         {domain.FileTypeMemory, manyValues(`{"memories":[`, `{"content":"a","tags":["b"]}`, maxUploadMemories, `]}`), ""},
-		"long session":          {domain.FileTypeSession, strings.Repeat(line, maxUploadElements), ""},
-		"plain text":            {domain.FileTypeMemory, strings.Repeat("a, b, [c], {d}\n", maxUploadElements/2), ""},
-		"broken":                {domain.FileTypeMemory, `{"memories":[`, ""}, // Its import fails with the reason.
+		"empty memories":          {domain.FileTypeMemory, manyValues(`{"memories":[`, `{}`, n, `]}`), "JSON values"},
+		"other spelling":          {domain.FileTypeMemory, manyValues(`{"MEMORIES":[`, `{}`, n, `]}`), "JSON values"},
+		"broken at the end":       {domain.FileTypeMemory, manyValues(`{"memories":[`, `{}`, n, ``), "JSON values"},
+		"nested metadata":         {domain.FileTypeMemory, manyValues(`{"memories":[{"content":"a","metadata":{"a":[`, `[]`, n, `]}}]}`), "JSON values"},
+		"empty messages":          {domain.FileTypeSession, manyValues(`{"messages":[`, `{}`, n, `]}`), "JSON values"},
+		"one line of a session":   {domain.FileTypeSession, line + manyValues(`{"role":[`, `[]`, n, `]}`), "JSON values"},
+		"too many memories":       {domain.FileTypeMemory, manyValues(`{"memories":[`, `{"content":"a"}`, maxUploadMemories+1, `]}`), "has 10001 memories, the limit is 10000"},
+		"most memories":           {domain.FileTypeMemory, manyValues(`{"memories":[`, `{"content":"a","tags":["b"]}`, maxUploadMemories, `]}`), ""},
+		"most messages":           {domain.FileTypeSession, strings.Repeat(line, maxSessionMessages), ""},
+		"too many messages":       {domain.FileTypeSession, strings.Repeat(line, maxSessionMessages+1), "has 10001 messages, the limit is 10000"},
+		"too much text":           {domain.FileTypeSession, line + `{"role":"user","content":"` + strings.Repeat("é", maxSessionText) + `"}`, "has 1000010 characters of conversation, the limit is 1000000"},
+		"too much text in a role": {domain.FileTypeSession, `{"role":"` + strings.Repeat("a", maxSessionText) + `","content":"b"}`, "has 1000001 characters"},
+		"tool output and injected memories do not count": {domain.FileTypeSession, line + `{"role":"tool","content":"` + strings.Repeat("a", maxSessionText) + `"}` + "\n" +
+			`{"role":"user","content":"<relevant-memories>` + strings.Repeat("a", maxSessionText) + `</relevant-memories>hi"}`, ""},
+		"plain text": {domain.FileTypeMemory, strings.Repeat("a, b, [c], {d}\n", maxUploadElements/2), ""},
+		"broken":     {domain.FileTypeMemory, `{"memories":[`, ""}, // Its import fails with the reason.
 	} {
 		t.Run(name, func(t *testing.T) {
-			checker := NewUploadChecker()
+			checker := NewUploadChecker(nil, true)
 			err := checker.Check(context.Background(), writeUpload(t, tt.content), tt.fileType)
 			if tt.refused == "" && err != nil {
 				t.Fatalf("error = %v", err)
@@ -87,7 +94,7 @@ func TestLargeUploadsWaitForASlot(t *testing.T) {
 		"size":   strings.Repeat("a", largeUploadBytes+1),
 		"values": manyValues(`{"memories":[{"metadata":{"a":[`, `1`, largeUploadElements+1, `]}}]}`),
 	}
-	checker := NewUploadChecker()
+	checker := NewUploadChecker(nil, true)
 	for range largeUploadSlots {
 		checker.slots <- struct{}{}
 	}
@@ -117,7 +124,7 @@ func TestUploadWorkerPostponesLargeImports(t *testing.T) {
 	for range largeUploadSlots {
 		worker.large <- struct{}{}
 	}
-	worker.retries.failed("large", 0, time.Now(), uploadRetryMax)
+	worker.retries.failed("large", 0, time.Now(), uploadTaskRetry)
 
 	if err := worker.processTask(context.Background(), task); err != nil {
 		t.Fatal(err)
@@ -128,7 +135,7 @@ func TestUploadWorkerPostponesLargeImports(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("the file is gone: %v", err)
 	}
-	if attempts, _ := worker.retries.failed("large", 0, time.Now(), uploadRetryMax); attempts != 2 {
+	if attempts, _ := worker.retries.failed("large", 0, time.Now(), uploadTaskRetry); attempts != 2 {
 		t.Fatalf("attempts = %d, want the earlier failure kept and the wait not counted", attempts)
 	}
 
@@ -194,4 +201,141 @@ func decodedValues(data []byte) int {
 		return n
 	}
 	return count(root)
+}
+
+func TestSessionsWithoutAnLLMHaveNoLimitsOfTheirOwn(t *testing.T) {
+	tasks := &countingUploadTasks{sessions: 50}
+	checker := NewUploadChecker(tasks, false)
+	checker.SetDailyLimits(UploadDailyLimits{Space: 100, Sessions: 50})
+	path := writeUpload(t, strings.Repeat(`{"role":"user","content":"hi"}`+"\n", maxSessionMessages+1))
+	if err := checker.Check(context.Background(), path, domain.FileTypeSession); err != nil {
+		t.Fatal(err)
+	}
+	if err := checker.Create(context.Background(), &domain.UploadTask{TenantID: "a", FileType: domain.FileTypeSession}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// countingUploadTasks counts like the database: tasks of the Space space, and
+// sessions of all Spaces.
+type countingUploadTasks struct {
+	uploadTaskStatusRepo
+	mu       sync.Mutex
+	space    int
+	sessions int
+	err      error
+	created  int
+}
+
+func (r *countingUploadTasks) CountLastDay(_ context.Context, tenantID string, fileType domain.FileType) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch {
+	case tenantID == "a" && fileType == "":
+		return r.space, r.err
+	case tenantID == "" && fileType == domain.FileTypeSession:
+		return r.sessions, r.err
+	}
+	return 0, errors.New("unexpected count")
+}
+
+func (r *countingUploadTasks) Create(_ context.Context, task *domain.UploadTask) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.created++
+	r.space++
+	if task.FileType == domain.FileTypeSession {
+		r.sessions++
+	}
+	return nil
+}
+
+func TestDailyLimits(t *testing.T) {
+	limits := UploadDailyLimits{Space: 100, Sessions: 50}
+	for name, tt := range map[string]struct {
+		limits          UploadDailyLimits
+		space, sessions int
+		fileType        domain.FileType
+		refused         string
+	}{
+		"below both":                     {limits, 99, 49, domain.FileTypeSession, ""},
+		"Space limit":                    {limits, 100, 0, domain.FileTypeMemory, "This Space has reached its limit of 100 imports"},
+		"session limit":                  {limits, 0, 50, domain.FileTypeSession, "The server has reached its limit of session imports"},
+		"sessions do not block memories": {limits, 0, 50, domain.FileTypeMemory, ""},
+		"no limits":                      {UploadDailyLimits{}, 1000, 1000, domain.FileTypeSession, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tasks := &countingUploadTasks{space: tt.space, sessions: tt.sessions}
+			checker := NewUploadChecker(tasks, true)
+			checker.SetDailyLimits(tt.limits)
+			err := checker.Create(context.Background(), &domain.UploadTask{TenantID: "a", FileType: tt.fileType})
+			var limitErr *UploadDailyLimitError
+			if refused := errors.As(err, &limitErr); refused != (tt.refused != "") || refused && !strings.Contains(err.Error(), tt.refused) || !refused && err != nil {
+				t.Fatalf("error = %v, want %q", err, tt.refused)
+			}
+			if tasks.created == 1 != (tt.refused == "") {
+				t.Fatalf("created %d tasks", tasks.created)
+			}
+		})
+	}
+}
+
+func TestDailyLimitHoldsForParallelUploads(t *testing.T) {
+	tasks := &countingUploadTasks{space: 98}
+	checker := NewUploadChecker(tasks, true)
+	checker.SetDailyLimits(UploadDailyLimits{Space: 100})
+	var wg sync.WaitGroup
+	for range 20 {
+		wg.Go(func() {
+			_ = checker.Create(context.Background(), &domain.UploadTask{TenantID: "a", FileType: domain.FileTypeMemory})
+		})
+	}
+	wg.Wait()
+	if tasks.created != 2 {
+		t.Fatalf("created %d tasks, want the 2 that were left", tasks.created)
+	}
+}
+
+func TestUploadIsRefusedWhenItCannotBeCounted(t *testing.T) {
+	tasks := &countingUploadTasks{err: errors.New("database is down")}
+	checker := NewUploadChecker(tasks, true)
+	checker.SetDailyLimits(UploadDailyLimits{Space: 100})
+	if err := checker.Create(context.Background(), &domain.UploadTask{TenantID: "a"}); !errors.Is(err, tasks.err) || tasks.created != 0 {
+		t.Fatalf("error = %v with %d tasks created", err, tasks.created)
+	}
+	checker.queue <- struct{}{} // another upload is stuck
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := checker.Create(ctx, &domain.UploadTask{TenantID: "a"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want it to stop waiting", err)
+	}
+}
+
+func TestSessionPartGivesUpAfterAFewAttempts(t *testing.T) {
+	for fileType, want := range map[domain.FileType]domain.TaskStatus{
+		domain.FileTypeSession: domain.TaskFailed,
+		domain.FileTypeMemory:  domain.TaskPending,
+	} {
+		repo := &uploadTaskStatusRepo{}
+		worker := &UploadWorker{tasks: repo}
+		task := domain.UploadTask{TaskID: "a", FileType: fileType, FilePath: writeUpload(t, "{}"), CreatedAt: time.Now()}
+		for attempt := 1; attempt <= 5; attempt++ {
+			if attempt > 1 && repo.status != domain.TaskPending {
+				t.Fatalf("%s: gave up after %d attempts", fileType, attempt-1)
+			}
+			_ = worker.retryPart(context.Background(), task, 0, 3, errors.New("LLM is down"), slog.Default())
+		}
+		if repo.status != want {
+			t.Fatalf("%s: status = %q after 5 attempts, want %q", fileType, repo.status, want)
+		}
+	}
+	var retries uploadRetries
+	now, waited := time.Now(), time.Duration(0)
+	for range uploadSessionPartRetry.attempts - 1 {
+		retries.failed("a", 0, now, uploadSessionPartRetry)
+		waited += retries.tasks["a"].until.Sub(now)
+	}
+	if waited != 130*time.Minute {
+		t.Fatalf("the attempts are spread over %v, want 2h10m", waited)
+	}
 }

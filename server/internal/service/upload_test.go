@@ -539,6 +539,10 @@ func (r *uploadTaskStatusRepo) ListByTenant(context.Context, string) ([]domain.U
 	return nil, nil
 }
 
+func (r *uploadTaskStatusRepo) CountLastDay(context.Context, string, domain.FileType) (int, error) {
+	return 0, nil
+}
+
 func (r *uploadTaskStatusRepo) UpdateStatus(ctx context.Context, _ string, status domain.TaskStatus, errorMsg string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -611,7 +615,7 @@ func TestUploadWorkerRetriesWhatCanPassAndKeepsTheFile(t *testing.T) {
 			repo := &uploadTaskStatusRepo{}
 			worker := &UploadWorker{tasks: repo, tenants: tt.tenants, pool: pool, encryptor: encrypt.NewPlainEncryptor()}
 			for range tt.attempts {
-				worker.retries.failed("task-a", 0, time.Now().Add(-tt.failingSince), uploadRetryMax)
+				worker.retries.failed("task-a", 0, time.Now().Add(-tt.failingSince), uploadTaskRetry)
 			}
 			_ = worker.processTask(context.Background(), domain.UploadTask{TaskID: "task-a", TenantID: "tenant-a", FilePath: path, CreatedAt: time.Now().Add(-tt.age)})
 			if repo.status != tt.wantStatus || repo.errorMsg != tt.wantMessage {
@@ -637,7 +641,7 @@ func TestUploadRetriesWaitLongerEachTimeAndAreForgotten(t *testing.T) {
 	}
 	start := time.Now()
 	for i, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
-		if attempts, since := retries.failed("task-a", 0, start, uploadRetryMax); attempts != i+1 || since != start {
+		if attempts, since := retries.failed("task-a", 0, start, uploadTaskRetry); attempts != i+1 || since != start {
 			t.Fatalf("attempts = %d since %v, want %d", attempts, since, i+1)
 		}
 		if !waits(start.Add(want-time.Second)) || waits(start.Add(want)) {
@@ -645,22 +649,22 @@ func TestUploadRetriesWaitLongerEachTimeAndAreForgotten(t *testing.T) {
 		}
 	}
 	for range 100 {
-		retries.failed("task-a", 0, start, uploadRetryMax)
+		retries.failed("task-a", 0, start, uploadTaskRetry)
 	}
-	if !waits(start.Add(uploadRetryMax - time.Second)) {
+	if !waits(start.Add(uploadTaskRetry.max - time.Second)) {
 		t.Fatal("many failures end the wait")
 	}
 
 	later := start.Add(time.Hour)
-	if attempts, since := retries.failed("task-a", 1, later, uploadRetryMax); attempts != 1 || since != later {
+	if attempts, since := retries.failed("task-a", 1, later, uploadTaskRetry); attempts != 1 || since != later {
 		t.Fatalf("attempts = %d since %v after another instance made progress", attempts, since)
 	}
-	retries.excluded(later.Add(uploadRetryMax + uploadRetryMemory + time.Second))
-	if attempts, _ := retries.failed("task-a", 1, later, uploadRetryMax); attempts != 1 {
+	retries.excluded(later.Add(uploadTaskRetry.max + uploadRetryMemory + time.Second))
+	if attempts, _ := retries.failed("task-a", 1, later, uploadTaskRetry); attempts != 1 {
 		t.Fatalf("attempts = %d after the import was forgotten", attempts)
 	}
 	retries.yield("task-b", start)
-	if attempts, _ := retries.failed("task-b", 0, start, uploadRetryMax); attempts != 1 {
+	if attempts, _ := retries.failed("task-b", 0, start, uploadTaskRetry); attempts != 1 {
 		t.Fatalf("giving others a turn counted as a failure: %d", attempts)
 	}
 }
@@ -720,10 +724,10 @@ func TestFailedImportsGetOnlyTheSlotsOthersLeaveFree(t *testing.T) {
 	for i := range 20 { // the oldest, and all due again
 		id := fmt.Sprint("failed-", i)
 		repo.pending = append(repo.pending, id)
-		worker.retries.failed(id, 0, past, uploadRetryMax)
+		worker.retries.failed(id, 0, past, uploadTaskRetry)
 	}
 	repo.pending = append(repo.pending, "waiting", "new-1", "new-2")
-	worker.retries.failed("waiting", 0, time.Now(), uploadRetryMax)
+	worker.retries.failed("waiting", 0, time.Now(), uploadTaskRetry)
 
 	tasks, err := worker.claim(context.Background(), 5)
 	if err != nil || len(tasks) != 5 || tasks[0].TaskID != "new-1" || tasks[1].TaskID != "new-2" {

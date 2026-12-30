@@ -85,7 +85,7 @@ func NewServer(
 		tenant:                tenantSvc,
 		uploadTasks:           uploadTasks,
 		uploadDir:             uploadDir,
-		uploadChecker:         service.NewUploadChecker(),
+		uploadChecker:         service.NewUploadChecker(uploadTasks, llmClient != nil && ingestMode != service.ModeRaw),
 		embedder:              embedder,
 		llmClient:             llmClient,
 		autoModel:             autoModel,
@@ -136,6 +136,12 @@ func (s *Server) WithSpaceChainCreateGate(required bool, secret string) *Server 
 
 func (s *Server) WithProvisionRateLimit(mw func(http.Handler) http.Handler) *Server {
 	s.provisionRateLimit = mw
+	return s
+}
+
+// WithImportLimits limits the imports of 24 hours. Zero is no limit.
+func (s *Server) WithImportLimits(limits service.UploadDailyLimits) *Server {
+	s.uploadChecker.SetDailyLimits(limits)
 	return s
 }
 
