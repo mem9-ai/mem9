@@ -32,6 +32,10 @@ type testConnector struct {
 	schemaRows   []schemaTestRow
 	connectCalls atomic.Int32
 	queryCalls   atomic.Int32
+	// firstClose, if set, holds up the first connection that is closed.
+	closeStarted chan struct{}
+	firstClose   chan struct{}
+	closeBegun   atomic.Bool
 }
 
 type schemaTestRow struct {
@@ -58,7 +62,13 @@ func (c *testConn) Prepare(query string) (driver.Stmt, error) {
 	return nil, errors.New("prepare not supported")
 }
 
-func (c *testConn) Close() error { return nil }
+func (c *testConn) Close() error {
+	if c.connector.firstClose != nil && c.connector.closeBegun.CompareAndSwap(false, true) {
+		close(c.connector.closeStarted)
+		<-c.connector.firstClose
+	}
+	return nil
+}
 
 func (c *testConn) Begin() (driver.Tx, error) {
 	return nil, errors.New("begin not supported")
@@ -466,6 +476,66 @@ func TestPool_StalledRetiredHandleFailsFastAndEvictsNobody(t *testing.T) {
 	}
 	if pool.opening != 0 {
 		t.Fatalf("opening = %d after a failed attempt", pool.opening)
+	}
+}
+
+// A tenant can return while its retired handle still closes idle connections. If the
+// handle kept connections again before that ends, database/sql would close some of
+// those instead and hand them out afterwards, which panics.
+func TestPool_ReturningTenantWaitsForTheCloseOfIdleConnections(t *testing.T) {
+	ctx := context.Background()
+	connector := &testConnector{closeStarted: make(chan struct{}), firstClose: make(chan struct{})}
+	withSQLOpen(t, func(string, string) (*sql.DB, error) { return sql.OpenDB(connector), nil })
+	pool := NewPool(PoolConfig{TotalLimit: 1})
+	defer pool.Close()
+
+	db, err := pool.Get(ctx, "tenant-a", "dsn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var held [4]*sql.Conn
+	for i := range held {
+		if held[i], err = db.Conn(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = held[0].Close()
+	_ = held[1].Close()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		pool.evictIdle(time.Now().Add(pool.idleTimeout + time.Minute))
+	}()
+	<-connector.closeStarted
+	go func() {
+		defer wg.Done()
+		if again, err := pool.Get(ctx, "tenant-a", "dsn"); err != nil || again != db {
+			t.Errorf("Get() = %p, %v, want the retired handle", again, err)
+		}
+	}()
+	time.Sleep(50 * time.Millisecond) // Let the tenant return as far as it can.
+	_ = held[2].Close()
+	_ = held[3].Close()
+	close(connector.firstClose)
+	wg.Wait()
+
+	for i := range held {
+		if held[i], err = db.Conn(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := held[i].Raw(func(conn any) error {
+			if conn == nil {
+				return errors.New("closed already")
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("connection %d: %v", i, err)
+		}
+	}
+	for _, conn := range held {
+		_ = conn.Close()
 	}
 }
 

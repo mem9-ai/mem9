@@ -64,7 +64,9 @@ type tenantConn struct {
 	// broken marks a handle that failed its ping. It is never handed out again.
 	broken bool
 
-	// idleMu orders the calls that change how many idle connections db keeps.
+	// idleMu orders the calls that change how many idle connections db keeps. A call
+	// that lowers the number closes connections without the lock of db. If another
+	// call raised it meanwhile, db could close connections that it hands out again.
 	idleMu sync.Mutex
 }
 
@@ -308,7 +310,9 @@ func (p *TenantPool) revive(conn *tenantConn) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), p.connectTimeout)
 	defer cancel()
 	// Keep the connection of a successful check for the query that follows.
+	conn.idleMu.Lock()
 	conn.db.SetMaxIdleConns(p.maxIdle)
+	conn.idleMu.Unlock()
 	err := conn.db.PingContext(ctx)
 
 	p.mu.Lock()
