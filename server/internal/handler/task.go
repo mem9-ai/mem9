@@ -1,9 +1,6 @@
 package handler
 
 import (
-	"crypto/rand"
-	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -110,32 +107,13 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Use O_EXCL to atomically create file and detect collisions.
-	// If collision, append random suffix and retry.
-	var filePath string
-	var dst *os.File
-	for attempt := 0; attempt < 5; attempt++ {
-		candidate := fileName
-		if attempt > 0 {
-			ext := filepath.Ext(fileName)
-			base := strings.TrimSuffix(fileName, ext)
-			candidate = fmt.Sprintf("%s_%s%s", base, randomSuffix(6), ext)
-		}
-		filePath = filepath.Join(dir, candidate)
-		f, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err == nil {
-			dst = f
-			fileName = candidate
-			break
-		}
-		if !errors.Is(err, os.ErrExist) {
-			s.handleError(r.Context(), w, err)
-			return
-		}
-		// File exists, retry with new suffix
-	}
-	if dst == nil {
-		s.handleError(r.Context(), w, &domain.ValidationError{Field: "file", Message: "failed to create unique filename after retries"})
+	// The task ID makes the path unique across instances. With the uploaded name in
+	// the path, two instances could hold different files at the same path, and one
+	// would import the wrong content.
+	filePath := filepath.Join(dir, taskID+".json")
+	dst, err := os.OpenFile(filePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		s.handleError(r.Context(), w, err)
 		return
 	}
 
@@ -275,13 +253,6 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		Done:   task.DoneChunks,
 		Error:  task.ErrorMsg,
 	})
-}
-
-// randomSuffix returns a hex-encoded random string of n bytes.
-func randomSuffix(n int) string {
-	b := make([]byte, n)
-	_, _ = rand.Read(b)
-	return hex.EncodeToString(b)
 }
 
 func sanitizeFilename(name string) (string, error) {

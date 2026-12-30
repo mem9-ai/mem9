@@ -529,7 +529,7 @@ func (r *uploadTaskStatusRepo) UpdateProgress(context.Context, string, int) erro
 
 func (r *uploadTaskStatusRepo) UpdateTotalChunks(context.Context, string, int) error { return nil }
 
-func (r *uploadTaskStatusRepo) FetchPending(context.Context, int) ([]domain.UploadTask, error) {
+func (r *uploadTaskStatusRepo) FetchPending(context.Context, int, []string) ([]domain.UploadTask, error) {
 	return nil, nil
 }
 
@@ -537,48 +537,90 @@ func (r *uploadTaskStatusRepo) ResetProcessing(context.Context, time.Duration) (
 	return 0, nil
 }
 
-func TestUploadWorkerRequeueTaskKeepsPending(t *testing.T) {
-	repo := &uploadTaskStatusRepo{}
-	worker := &UploadWorker{tasks: repo}
-	task := domain.UploadTask{TaskID: "task-a"}
-
-	err := worker.requeueTask(context.Background(), task, errors.New("schema not ready"), nil)
-	if err == nil {
-		t.Fatal("expected requeueTask to return original error")
-	}
-	if repo.status != domain.TaskPending {
-		t.Fatalf("status = %q, want pending", repo.status)
-	}
-	if repo.errorMsg != "" {
-		t.Fatalf("error message = %q, want empty", repo.errorMsg)
-	}
+type uploadTenantRepo struct {
+	mockTenantRepo
+	err error
 }
 
-type uploadTenantRepo struct{ mockTenantRepo }
-
-func (*uploadTenantRepo) GetByID(_ context.Context, id string) (*domain.Tenant, error) {
+func (r *uploadTenantRepo) GetByID(_ context.Context, id string) (*domain.Tenant, error) {
+	if r.err != nil {
+		return nil, r.err
+	}
 	return &domain.Tenant{ID: id, Status: domain.TenantActive}, nil
 }
 
-func TestUploadWorkerKeepsTheFileWhenTheTenantPoolIsFull(t *testing.T) {
+func TestUploadWorkerRetriesWhatCanPassAndKeepsTheFile(t *testing.T) {
 	pool := tenant.NewPool(tenant.PoolConfig{TotalLimit: -1})
 	defer pool.Close()
-	path := filepath.Join(t.TempDir(), "upload.json")
-	if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
-		t.Fatalf("write upload: %v", err)
-	}
-	repo := &uploadTaskStatusRepo{}
-	worker := &UploadWorker{tasks: repo, tenants: &uploadTenantRepo{}, pool: pool, encryptor: encrypt.NewPlainEncryptor()}
+	young, old := time.Now().Add(-time.Hour), time.Now().Add(-25*time.Hour)
 
-	err := worker.processTask(context.Background(), domain.UploadTask{TaskID: "task-a", TenantID: "tenant-a", FilePath: path})
-	if !errors.Is(err, tenant.ErrPoolFull) {
-		t.Fatalf("processTask() error = %v, want ErrPoolFull", err)
+	for name, tt := range map[string]struct {
+		tenants     *uploadTenantRepo
+		created     time.Time
+		missing     bool
+		attempts    int
+		wantStatus  domain.TaskStatus
+		wantMessage string
+	}{
+		"pool full":                      {&uploadTenantRepo{}, young, false, 1, domain.TaskPending, "The Space database could not be reached."},
+		"tenant lookup fails":            {&uploadTenantRepo{err: errors.New("dial tcp 10.0.0.1: refused")}, young, false, 5, domain.TaskPending, "The Space could not be looked up."},
+		"tenant is gone":                 {&uploadTenantRepo{err: domain.ErrNotFound}, young, false, 1, domain.TaskFailed, "resolve tenant: not found"},
+		"file on another instance":       {&uploadTenantRepo{}, young, true, 5, domain.TaskPending, ""},
+		"first turn after a day":         {&uploadTenantRepo{}, old, false, 1, domain.TaskPending, "The Space database could not be reached."},
+		"still failing after a day":      {&uploadTenantRepo{}, old, false, 3, domain.TaskFailed, "The Space database could not be reached."},
+		"file still missing after a day": {&uploadTenantRepo{}, old, true, 3, domain.TaskFailed, "The uploaded file is no longer available. Upload it again."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "upload.json")
+			if !tt.missing {
+				if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			repo := &uploadTaskStatusRepo{}
+			worker := &UploadWorker{tasks: repo, tenants: tt.tenants, pool: pool, encryptor: encrypt.NewPlainEncryptor()}
+			task := domain.UploadTask{TaskID: "task-a", TenantID: "tenant-a", FilePath: path, CreatedAt: tt.created}
+			for range tt.attempts {
+				_ = worker.processTask(context.Background(), task)
+			}
+			if repo.status != tt.wantStatus || repo.errorMsg != tt.wantMessage {
+				t.Fatalf("status = %q with %q, want %q with %q", repo.status, repo.errorMsg, tt.wantStatus, tt.wantMessage)
+			}
+			_, err := os.Stat(path)
+			if kept := err == nil; kept != (!tt.missing && tt.wantStatus == domain.TaskPending) {
+				t.Fatalf("file kept = %v", kept)
+			}
+			if waits := len(worker.retries.waiting(time.Now())) == 1; waits != (tt.wantStatus == domain.TaskPending) {
+				t.Fatalf("waits for another attempt = %v", waits)
+			}
+		})
 	}
-	if repo.status != domain.TaskPending {
-		t.Fatalf("status = %q, want pending", repo.status)
+}
+
+func TestUploadRetriesWaitLongerEachTimeAndAreForgotten(t *testing.T) {
+	var retries uploadRetries
+	now := time.Now()
+	for i, want := range []time.Duration{30 * time.Second, time.Minute, 2 * time.Minute, 4 * time.Minute, 5 * time.Minute, 5 * time.Minute} {
+		if attempts := retries.failed("task-a", now); attempts != i+1 {
+			t.Fatalf("attempts = %d, want %d", attempts, i+1)
+		}
+		if len(retries.waiting(now.Add(want-time.Second))) != 1 || len(retries.waiting(now.Add(want))) != 0 {
+			t.Fatalf("attempt %d does not wait %v", i+1, want)
+		}
 	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("the uploaded file is gone: %v", err)
+	for range 100 {
+		retries.failed("task-a", now)
+	}
+	if len(retries.waiting(now.Add(uploadRetryMax-time.Second))) != 1 {
+		t.Fatal("many failures end the wait")
+	}
+	retries.waiting(now.Add(uploadRetryMax + 2*time.Hour))
+	if attempts := retries.failed("task-a", now); attempts != 1 {
+		t.Fatalf("attempts = %d after the import was forgotten", attempts)
+	}
+	retries.yield("task-b", now)
+	if attempts := retries.failed("task-b", now); attempts != 1 {
+		t.Fatalf("giving others a turn counted as a failure: %d", attempts)
 	}
 }
 
