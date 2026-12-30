@@ -40,17 +40,22 @@ with tempfile.TemporaryDirectory(prefix="mem9-dev-watch-") as directory:
     make.write_text("#!/bin/sh\nexit 0\n")
     make.chmod(0o700)
     fake = root / "server/fake-server"
-    fake.write_text("#!/usr/bin/env python3\nimport os,time\nfrom pathlib import Path\nPath(os.environ['TEST_SERVER_PID']).write_text(str(os.getpid()))\nwhile True: time.sleep(1)\n")
+    fake.write_text("#!/usr/bin/env python3\nimport os,time\nfrom pathlib import Path\nPath(os.environ['TEST_SERVER_ENV']).write_text(os.environ.get('MNEMO_ENV', ''))\nPath(os.environ['TEST_SERVER_PID']).write_text(str(os.getpid()))\nwhile True: time.sleep(1)\n")
     fake.chmod(0o700)
     pidfile = root / "pid"
+    envfile = root / "env"
     env = dict(os.environ, PATH=f"{root / 'tools'}:{os.environ['PATH']}",
-               MNEMO_DEV_BIN=str(fake), MNEMO_DEV_WATCH_INTERVAL="0.1", TEST_SERVER_PID=str(pidfile))
+               MNEMO_DEV_BIN=str(fake), MNEMO_DEV_WATCH_INTERVAL="0.1", TEST_SERVER_PID=str(pidfile),
+               TEST_SERVER_ENV=str(envfile))
+    env.pop("MNEMO_ENV", None)
+    env.pop("APP_ENV", None)
     watcher = subprocess.Popen(["bash", str(root / "server/scripts/dev-watch.sh")], env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     children = []
     try:
         first = wait_for(lambda: int(pidfile.read_text()) if pidfile.exists() else None, "initial server did not start")
         children.append(first)
+        assert envfile.read_text() == "development", "server did not start in development mode"
         cached_source.write_text("dependency version 2")
         time.sleep(0.5)
         assert int(pidfile.read_text()) == first, "dependency cache triggered reload"

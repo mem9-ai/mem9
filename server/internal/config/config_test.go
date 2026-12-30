@@ -127,6 +127,96 @@ func TestCheckSecretStorage(t *testing.T) {
 	}
 }
 
+func TestLoad_EnvironmentDefaultsToProduction(t *testing.T) {
+	const production = "https://mem9.ai"
+	const development = "https://mem9.ai,http://localhost:4321,http://127.0.0.1:4321"
+	tests := []struct {
+		name, mnemoEnv, appEnv, origins string
+		wantDevelopment                 bool
+		wantOrigins                     string
+	}{
+		{name: "nothing set", wantOrigins: production},
+		{name: "production", mnemoEnv: "production", wantOrigins: production},
+		{name: "prod", mnemoEnv: "prod", wantOrigins: production},
+		{name: "development", mnemoEnv: "development", wantDevelopment: true, wantOrigins: development},
+		{name: "dev with case and spaces", mnemoEnv: " DEV ", wantDevelopment: true, wantOrigins: development},
+		{name: "APP_ENV fallback", appEnv: "development", wantDevelopment: true, wantOrigins: development},
+		{name: "MNEMO_ENV wins over APP_ENV", mnemoEnv: "production", appEnv: "development", wantOrigins: production},
+		{name: "staging is strict", mnemoEnv: "staging", wantOrigins: production},
+		{name: "a typo is strict", mnemoEnv: "developmnet", wantOrigins: production},
+		{name: "explicit origins win", origins: "http://localhost:3000", wantOrigins: "http://localhost:3000"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("MNEMO_DSN", "test-dsn")
+			t.Setenv("MNEMO_ENV", tt.mnemoEnv)
+			t.Setenv("APP_ENV", tt.appEnv)
+			t.Setenv("MNEMO_CORS_ALLOWED_ORIGINS", tt.origins)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if got := cfg.IsDevelopment(); got != tt.wantDevelopment {
+				t.Fatalf("IsDevelopment = %v, want %v", got, tt.wantDevelopment)
+			}
+			if got := strings.Join(cfg.CORSAllowedOrigins, ","); got != tt.wantOrigins {
+				t.Fatalf("CORSAllowedOrigins = %q, want %q", got, tt.wantOrigins)
+			}
+		})
+	}
+}
+
+func TestSecurityWarnings(t *testing.T) {
+	const secret = "create-secret-value"
+	secure := map[string]string{
+		"MNEMO_ENV":                                "production",
+		"MNEMO_SPACE_CHAIN_CREATE_SECRET":          secret,
+		"MNEMO_SPACE_CHAIN_CREATE_SECRET_REQUIRED": "true",
+		"MNEMO_SPACE_CREDENTIAL_WRITES":            "independent",
+	}
+	tests := []struct {
+		name string
+		env  map[string]string // changes to the secure settings
+		want []string          // one fragment for each expected warning
+	}{
+		{name: "everything on"},
+		{name: "defaults", env: map[string]string{"MNEMO_ENV": "", "MNEMO_SPACE_CHAIN_CREATE_SECRET": "", "MNEMO_SPACE_CHAIN_CREATE_SECRET_REQUIRED": "", "MNEMO_SPACE_CREDENTIAL_WRITES": ""},
+			want: []string{"set MNEMO_SPACE_CHAIN_CREATE_SECRET and", "MNEMO_SPACE_CREDENTIAL_WRITES=independent"}},
+		{name: "development", env: map[string]string{"MNEMO_ENV": "development"}, want: []string{"MNEMO_ENV is development"}},
+		{name: "unknown environment", env: map[string]string{"MNEMO_ENV": "staging"}, want: []string{"not a known environment name"}},
+		{name: "secret set but not enforced", env: map[string]string{"MNEMO_SPACE_CHAIN_CREATE_SECRET_REQUIRED": "false"}, want: []string{"is set but not enforced"}},
+		{name: "references still reuse the tenant ID", env: map[string]string{"MNEMO_SPACE_CREDENTIAL_WRITES": "references"}, want: []string{"MNEMO_SPACE_CREDENTIAL_WRITES=independent"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("MNEMO_DSN", "test-dsn")
+			t.Setenv("APP_ENV", "")
+			for key, value := range secure {
+				t.Setenv(key, value)
+			}
+			for key, value := range tt.env {
+				t.Setenv(key, value)
+			}
+			cfg, err := Load()
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			got := cfg.SecurityWarnings()
+			if len(got) != len(tt.want) {
+				t.Fatalf("SecurityWarnings = %q, want %d", got, len(tt.want))
+			}
+			for i, fragment := range tt.want {
+				if !strings.Contains(got[i], fragment) {
+					t.Errorf("warning %q does not contain %q", got[i], fragment)
+				}
+				if strings.Contains(got[i], secret) {
+					t.Errorf("warning %q contains the secret", got[i])
+				}
+			}
+		})
+	}
+}
+
 func TestLoad_AllowPlaintextSecretsRefusesUnreadableValue(t *testing.T) {
 	t.Setenv("MNEMO_DSN", "test-dsn")
 	t.Setenv("MNEMO_ALLOW_PLAINTEXT_SECRETS", "yes please")

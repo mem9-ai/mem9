@@ -6,6 +6,8 @@ REPO_ROOT="$(cd "$SERVER_DIR/.." && pwd)"
 BIN="${MNEMO_DEV_BIN:-$SERVER_DIR/bin/mnemo-server}"
 BUILD_TARGET="${MNEMO_DEV_BUILD_TARGET:-build}"
 WATCH_INTERVAL="${MNEMO_DEV_WATCH_INTERVAL:-1}"
+# The server uses the production rules unless told otherwise.
+export MNEMO_ENV="${MNEMO_ENV:-${APP_ENV:-development}}"
 # No load balancer sends requests to a development server that restarts.
 export MNEMO_SHUTDOWN_DELAY="${MNEMO_SHUTDOWN_DELAY:-0s}"
 

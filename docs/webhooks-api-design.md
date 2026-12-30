@@ -204,8 +204,8 @@ Consumers should verify the timestamp tolerance, recompute with the current sign
 
 ## URL Validation
 
-- Production requires HTTPS.
-- Development allows HTTP only for `localhost`, `127.0.0.1`, and `::1`.
+- HTTPS is required. This is the default.
+- `MNEMO_ENV=development` also allows HTTP, but only for `localhost`, `127.0.0.1`, and `::1`.
 - Userinfo URLs are rejected.
 - Literal private, link-local, loopback, and unspecified IP destinations are rejected unless the local-development exception applies.
 

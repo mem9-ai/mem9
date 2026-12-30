@@ -53,6 +53,9 @@ func main() {
 	if cfg.WritesPlaintextSecrets() {
 		logger.Warn("MNEMO_ALLOW_PLAINTEXT_SECRETS is set; new control-plane secrets, including tenant database passwords, are stored in plaintext")
 	}
+	for _, warning := range cfg.SecurityWarnings() {
+		logger.Warn("security setting", "warning", warning)
+	}
 
 	db, err := repository.NewDB(cfg.DBBackend, cfg.DSN)
 	if err != nil {
@@ -140,7 +143,7 @@ func main() {
 		logger.Error("failed to initialize webhook tables", "err", err)
 		os.Exit(1)
 	}
-	allowLocalWebhookHTTP := cfg.Env != "prod" && cfg.Env != "production"
+	allowLocalWebhookHTTP := cfg.IsDevelopment()
 	webhookSvc := webhook.NewService(webhookStore, webhookSecretEncryptor, allowLocalWebhookHTTP)
 	// work holds everything that must end before the resources it uses are closed.
 	work := background.NewGroup()
