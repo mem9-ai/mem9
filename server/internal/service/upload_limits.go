@@ -151,7 +151,10 @@ func checkSession(messages []IngestMessage) error {
 	}
 	text := 0
 	for _, message := range blankToolMessages(stripInjectedContext(messages)) {
-		text += utf8.RuneCountInString(message.Content)
+		if message.Content != "" {
+			// The LLM sees the role of each message too, and a role can have any length.
+			text += utf8.RuneCountInString(message.Role) + utf8.RuneCountInString(message.Content)
+		}
 	}
 	if text > maxSessionText {
 		return &domain.ValidationError{Field: "file", Message: fmt.Sprintf("has %d characters of conversation, the limit is %d, not counting tool output; split it into smaller files", text, maxSessionText)}
