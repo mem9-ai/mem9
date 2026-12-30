@@ -2349,7 +2349,7 @@
       },
       "CreateImport": {
         "required": true,
-        "description": "Multipart upload for async file ingest. File size is limited to 50 MiB. The upload may return 202 before background processing; for file_type=memory, any memories[].metadata.external_provenance member is reserved and causes the import task to fail without writing that file.",
+        "description": "Multipart upload for async file ingest. File size is limited to 50 MiB. A memory file holds at most 10,000 memories, and one JSON document (the file, or one line of a JSONL file) at most 500,000 values; larger ones get 400. 503 with Retry-After means that too many large files are being uploaded. The upload may return 202 before background processing; for file_type=memory, any memories[].metadata.external_provenance member is reserved and causes the import task to fail without writing that file.",
         "content": {
           "multipart/form-data": {
             "schema": {
@@ -3370,7 +3370,7 @@
             "description": "Optional session ID associated with session imports."
           }
         },
-        "description": "Multipart upload for async file ingest. File size is limited to 50 MiB. For JSON memory/session import files, include top-level appId or per-memory appId fields to assign imported rows to an application isolation id. The HTTP upload may return 202 before background validation; a memory import containing memories[].metadata.external_provenance fails as a task because the reserved envelope is accepted only through validated message ingest."
+        "description": "Multipart upload for async file ingest. File size is limited to 50 MiB. A memory file holds at most 10,000 memories, and one JSON document (the file, or one line of a JSONL file) at most 500,000 values; larger ones get 400. 503 with Retry-After means that too many large files are being uploaded. For JSON memory/session import files, include top-level appId or per-memory appId fields to assign imported rows to an application isolation id. The HTTP upload may return 202 before background validation; a memory import containing memories[].metadata.external_provenance fails as a task because the reserved envelope is accepted only through validated message ingest."
       },
       "MemoryListResponse": {
         "type": "object",

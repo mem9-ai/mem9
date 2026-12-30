@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,10 +12,15 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/qiffang/mnemos/server/internal/domain"
+	"github.com/qiffang/mnemos/server/internal/service"
 )
 
 // Maximum file size for uploads (50MB)
 const maxUploadSize = 50 << 20
+
+// uploadFormMemory is how much of an upload is kept in memory. The rest goes to the
+// directory for temporary files.
+const uploadFormMemory = 1 << 20
 
 // Maximum agent_id length (matches VARCHAR(100) in schema)
 const maxAgentIDLength = 100
@@ -49,7 +55,14 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	// This closes the body after maxUploadSize bytes, causing ParseMultipartForm to fail early.
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
 
-	if err := r.ParseMultipartForm(maxUploadSize); err != nil {
+	// The middleware copies the request, so net/http does not see the form and does not
+	// remove its temporary files.
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+	if err := r.ParseMultipartForm(uploadFormMemory); err != nil {
 		s.handleError(r.Context(), w, &domain.ValidationError{Message: "invalid multipart form or file too large: " + err.Error()})
 		return
 	}
@@ -139,6 +152,19 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if err := dst.Close(); err != nil {
 		if removeErr := os.Remove(filePath); removeErr != nil {
 			s.logger.Error("failed to remove file after close failure", "path", filePath, "err", removeErr)
+		}
+		s.handleError(r.Context(), w, err)
+		return
+	}
+
+	if err := s.uploadChecker.Check(r.Context(), filePath, domain.FileType(fileType)); err != nil {
+		if removeErr := os.Remove(filePath); removeErr != nil {
+			s.logger.Error("failed to remove refused upload file", "path", filePath, "err", removeErr)
+		}
+		if errors.Is(err, service.ErrUploadBusy) {
+			w.Header().Set("Retry-After", "30")
+			respondError(w, http.StatusServiceUnavailable, "Too many large files are being uploaded. Try again in a minute.")
+			return
 		}
 		s.handleError(r.Context(), w, err)
 		return

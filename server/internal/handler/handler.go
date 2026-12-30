@@ -40,6 +40,7 @@ type Server struct {
 	chains                *service.SpaceChainService
 	uploadTasks           repository.UploadTaskRepo
 	uploadDir             string
+	uploadChecker         *service.UploadChecker
 	embedder              *embed.Embedder
 	llmClient             *llm.Client
 	autoModel             string
@@ -84,6 +85,7 @@ func NewServer(
 		tenant:                tenantSvc,
 		uploadTasks:           uploadTasks,
 		uploadDir:             uploadDir,
+		uploadChecker:         service.NewUploadChecker(),
 		embedder:              embedder,
 		llmClient:             llmClient,
 		autoModel:             autoModel,
