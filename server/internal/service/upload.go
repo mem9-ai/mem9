@@ -10,10 +10,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
 	"github.com/qiffang/mnemos/server/internal/domain"
 	"github.com/qiffang/mnemos/server/internal/embed"
@@ -311,7 +313,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 
 	tenantInfo, err := w.tenants.GetByID(taskCtx, task.TenantID)
 	if errors.Is(err, domain.ErrNotFound) {
-		return w.failTask(ctx, task, fmt.Errorf("resolve tenant: %w", err), logger)
+		return w.failWithMessage(ctx, task, "The Space no longer exists.", err, logger)
 	}
 	if err != nil {
 		return w.retryTask(ctx, task, "The Space could not be looked up.", err, logger)
@@ -322,7 +324,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 	if err != nil {
 		// Decrypt failure may be due to encryption type change - don't delete file
 		// so operator can fix config and retry
-		if updateErr := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskFailed, fmt.Sprintf("decrypt tenant password: %v", err)); updateErr != nil {
+		if updateErr := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskFailed, "The credentials of the Space database could not be read."); updateErr != nil {
 			logger.Error("failed to update upload task status", "task_id", task.TaskID, "err", updateErr)
 		}
 		logger.Error("upload task failed: decrypt error (file retained for retry)", "task_id", task.TaskID, "err", err)
@@ -332,7 +334,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 
 	db, err := w.pool.Get(taskCtx, tenantInfo.ID, tenantInfo.DSNForBackend(w.pool.Backend()))
 	if errors.Is(err, domain.ErrSchemaIncompatible) {
-		return w.failTask(ctx, task, fmt.Errorf("get tenant db: %w", err), logger)
+		return w.failWithMessage(ctx, task, "The Space database has an incompatible schema.", err, logger)
 	}
 	if err != nil {
 		return w.retryTask(ctx, task, "The Space database could not be reached.", err, logger)
@@ -383,36 +385,45 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 			return w.retryTask(ctx, task, "The import could not be started.", err, logger)
 		}
 
-		// Process chunks with checkpoint-before-work pattern to prevent duplicates on crash.
-		// We increment done_chunks BEFORE processing so replay skips this chunk.
+		// Record each part before its work. If the process dies in the middle, the
+		// part is skipped, because ingesting it again could store facts twice.
 		for i, chunk := range chunks {
 			if i < doneChunks {
-				continue // Already processed before crash
+				continue
 			}
 			if w.stopping() || time.Now().After(turnEnds) {
 				return w.pauseTask(ctx, task, i, len(chunks), logger)
 			}
-			// Checkpoint: mark this chunk as "in progress" before doing work.
-			// On crash, replay will skip chunks where done_chunks > i.
 			if err := w.tasks.UpdateProgress(taskCtx, task.TaskID, i+1); err != nil {
-				return w.failTask(ctx, task, fmt.Errorf("checkpoint progress: %w", err), logger)
+				return w.retryPart(ctx, task, i, len(chunks), err, logger)
 			}
-			_, err := ingestSvc.Ingest(taskCtx, agentName, IngestRequest{
-				AgentID:   file.AgentID,
-				AppID:     fileAppID,
-				SessionID: file.SessionID,
-				Messages:  chunk,
-				Mode:      w.mode,
+			result, err := ingestSvc.Ingest(taskCtx, agentName, IngestRequest{
+				AgentID:     file.AgentID,
+				AppID:       fileAppID,
+				SessionID:   file.SessionID,
+				Messages:    chunk,
+				Mode:        w.mode,
+				RawMemoryID: uploadMemoryID(task.TaskID, i),
 			})
-			if err != nil {
-				return w.failTask(ctx, task, fmt.Errorf("ingest session chunk: %w", err), logger)
+			switch {
+			case errors.Is(err, domain.ErrValidation) || isInvalidDataError(err):
+				return w.failWithMessage(ctx, task, fmt.Sprintf("Part %d of %d contains data that cannot be stored.", i+1, len(chunks)), err, logger)
+			case err != nil:
+				return w.retryPart(ctx, task, i, len(chunks), err, logger)
+			case result.NothingApplied():
+				return w.retryPart(ctx, task, i, len(chunks), fmt.Errorf("ingest status %s with %d warnings", result.Status, result.Warnings), logger)
+			case result.Warnings > 0:
+				// Some facts are stored. Trying again could store them twice.
+				if err := w.markIncomplete(ctx, &task, i, len(chunks), result.Warnings, logger); err != nil {
+					return err
+				}
 			}
+			w.retries.forget(task.TaskID)
 			if i == len(chunks)-1 {
 				w.recordMemoryStats(taskCtx, task.TenantID, memRepo)
 			} else {
 				w.recordActivityOnly(task.TenantID)
 			}
-			doneChunks = i + 1
 		}
 
 	case domain.FileTypeMemory:
@@ -441,7 +452,8 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 			return w.retryTask(ctx, task, "The import could not be started.", err, logger)
 		}
 
-		// Process batches with checkpoint-before-work pattern to prevent duplicates on crash.
+		// Record each part after its work. A part is one transaction and its memories
+		// have fixed IDs, so a part that is imported again changes nothing.
 		batchIdx := 0
 		for i := 0; i < len(file.Memories); i += uploadMemoryBatchSize {
 			if batchIdx < doneChunks {
@@ -450,10 +462,6 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 			}
 			if w.stopping() || time.Now().After(turnEnds) {
 				return w.pauseTask(ctx, task, batchIdx, totalBatches, logger)
-			}
-			// Checkpoint: mark this batch as "in progress" before doing work.
-			if err := w.tasks.UpdateProgress(taskCtx, task.TaskID, batchIdx+1); err != nil {
-				return w.failTask(ctx, task, fmt.Errorf("checkpoint progress: %w", err), logger)
 			}
 			end := i + uploadMemoryBatchSize
 			if end > len(file.Memories) {
@@ -478,7 +486,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 					memType = domain.MemoryType(entry.MemoryType)
 				}
 				memories = append(memories, &domain.Memory{
-					ID:         uuid.New().String(),
+					ID:         uploadMemoryID(task.TaskID, i+j),
 					Content:    entry.Content,
 					Source:     entry.Source,
 					Tags:       entry.Tags,
@@ -494,9 +502,20 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 			writeStart := time.Now()
 			bulkErr := memRepo.BulkCreate(taskCtx, memories)
 			metrics.MemoryWriteDuration.WithLabelValues("bulk_create", metricStatus(bulkErr)).Observe(time.Since(writeStart).Seconds())
-			if bulkErr != nil {
-				return w.failTask(ctx, task, fmt.Errorf("bulk create memories: %w", bulkErr), logger)
+			if errors.Is(bulkErr, domain.ErrDuplicateKey) {
+				logger.Info("upload part was stored by an earlier attempt", "task_id", task.TaskID, "part", batchIdx+1)
+				bulkErr = nil
 			}
+			if isInvalidDataError(bulkErr) {
+				return w.failWithMessage(ctx, task, fmt.Sprintf("Part %d of %d contains data that cannot be stored.", batchIdx+1, totalBatches), bulkErr, logger)
+			}
+			if bulkErr != nil {
+				return w.retryPart(ctx, task, batchIdx, totalBatches, bulkErr, logger)
+			}
+			if err := w.tasks.UpdateProgress(taskCtx, task.TaskID, batchIdx+1); err != nil {
+				return w.retryPart(ctx, task, batchIdx, totalBatches, err, logger)
+			}
+			w.retries.forget(task.TaskID)
 			clusterID := tenantInfo.ClusterID
 			if clusterID == "" {
 				clusterID = "default"
@@ -508,14 +527,13 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 				w.recordActivityOnly(task.TenantID)
 			}
 			batchIdx++
-			doneChunks = batchIdx
 		}
 
 	default:
 		return w.failTask(ctx, task, fmt.Errorf("unsupported file type %q", task.FileType), logger)
 	}
 	// Use parent ctx for terminal status update so it succeeds even after taskCtx timeout
-	if err := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskDone, ""); err != nil {
+	if err := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskDone, incompleteNote(task)); err != nil {
 		// Task succeeded but finalization failed - do NOT delete file so retry is possible
 		logger.Error("task completed but status update failed - file retained for retry", "task_id", task.TaskID, "err", err)
 		return fmt.Errorf("update task status done: %w", err)
@@ -556,32 +574,116 @@ func (w *UploadWorker) ensureRuntimeSchema(ctx context.Context, db *sql.DB) erro
 // already, so the next worker goes on after them.
 func (w *UploadWorker) pauseTask(ctx context.Context, task domain.UploadTask, done, total int, logger *slog.Logger) error {
 	w.retries.yield(task.TaskID, time.Now())
-	if err := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskPending, ""); err != nil {
+	ctx, cancel := uploadStatusContext(ctx)
+	defer cancel()
+	if err := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskPending, incompleteNote(task)); err != nil {
 		return fmt.Errorf("requeue paused import: %w", err)
 	}
 	logger.Info("upload task paused", "task_id", task.TaskID, "done_chunks", done, "total_chunks", total)
 	return nil
 }
 
+// uploadStatusContext lets an import record its state although its work was
+// canceled. A stopping process waits about three seconds for that.
+func uploadStatusContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx.Err() == nil {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), 2500*time.Millisecond)
+}
+
+// uploadIncompleteNote stays with an import from its first part that was stored
+// only in part, through pauses and retries, to its end.
+const uploadIncompleteNote = "Some parts were imported incompletely."
+
+func incompleteNote(task domain.UploadTask) string {
+	if strings.Contains(task.ErrorMsg, uploadIncompleteNote) {
+		return uploadIncompleteNote
+	}
+	return ""
+}
+
+// withIncompleteNote adds the note of an incomplete import to message.
+func withIncompleteNote(task domain.UploadTask, message string) string {
+	return strings.TrimSpace(message + " " + incompleteNote(task))
+}
+
+// markIncomplete records at once that a part was stored only in part, so that the
+// import cannot end as a plain success.
+func (w *UploadWorker) markIncomplete(ctx context.Context, task *domain.UploadTask, part, total, failures int, logger *slog.Logger) error {
+	logger.Warn("upload part imported incompletely", "task_id", task.TaskID, "part", part+1, "total_chunks", total, "failures", failures)
+	task.ErrorMsg = uploadIncompleteNote
+	ctx, cancel := uploadStatusContext(ctx)
+	defer cancel()
+	if err := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskProcessing, task.ErrorMsg); err != nil {
+		return fmt.Errorf("record incomplete import: %w", err)
+	}
+	return nil
+}
+
+// retryPart puts an import back into the queue after part failed without storing
+// anything, so that the next attempt starts with that part again.
+func (w *UploadWorker) retryPart(ctx context.Context, task domain.UploadTask, part, total int, err error, logger *slog.Logger) error {
+	statusCtx, cancel := uploadStatusContext(ctx)
+	defer cancel()
+	// The part may be recorded as done already. Without this it would be skipped.
+	if progressErr := w.tasks.UpdateProgress(statusCtx, task.TaskID, part); progressErr != nil {
+		logger.Error("upload part failed and its progress could not be taken back; it will be skipped", "task_id", task.TaskID, "part", part+1, "err", progressErr)
+		return fmt.Errorf("take back import progress: %w", errors.Join(progressErr, err))
+	}
+	task.DoneChunks = part
+	return w.retryWithin(ctx, task, uploadPartRetryMax, fmt.Sprintf("Imported %d of %d parts. The next part failed.", part, total), err, logger)
+}
+
+// uploadMemoryID gives a memory of an import the same ID in every attempt.
+func uploadMemoryID(taskID string, index int) string {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte("mem9/import/"+taskID+"/"+strconv.Itoa(index))).String()
+}
+
+// isInvalidDataError reports a database error that the data itself causes, so that
+// another attempt cannot help. Everything else may pass.
+func isInvalidDataError(err error) bool {
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) {
+		switch mysqlErr.Number {
+		case 1048, 1264, 1292, 1366, 1406, 3140: // null, range, value, character set, length, JSON
+			return true
+		}
+		return false
+	}
+	var pgErr interface{ SQLState() string }
+	if errors.As(err, &pgErr) {
+		return strings.HasPrefix(pgErr.SQLState(), "22") || strings.HasPrefix(pgErr.SQLState(), "23")
+	}
+	return false
+}
+
 // retryTask puts an import back into the queue after a failure that can pass, and
-// keeps its file. Call it only before the import has started a part. This instance
-// waits before it tries again, so the import does not hold up others. message is
-// shown to the customer; err may name internal hosts and goes to the log only.
+// keeps its file. After the first part has started, call retryPart instead. This
+// instance waits before it tries again, so the import does not hold up others.
+// message is shown to the customer; err may name internal hosts and goes to the log
+// only.
 func (w *UploadWorker) retryTask(ctx context.Context, task domain.UploadTask, message string, err error, logger *slog.Logger) error {
+	return w.retryWithin(ctx, task, uploadRetryMax, message, err, logger)
+}
+
+func (w *UploadWorker) retryWithin(ctx context.Context, task domain.UploadTask, maxDelay time.Duration, message string, err error, logger *slog.Logger) error {
 	now := time.Now()
-	attempts, since := w.retries.failed(task.TaskID, task.DoneChunks, now, uploadRetryMax)
+	attempts, since := w.retries.failed(task.TaskID, task.DoneChunks, now, maxDelay)
 	limit := uploadRetryLimit
 	if errors.Is(err, os.ErrNotExist) {
 		limit = uploadMissingLimit
 	}
 	if now.Sub(since) >= limit || attempts >= uploadAgeMinAttempts && now.Sub(task.CreatedAt) >= uploadAgeLimit {
-		logger.Error("upload task gave up", "task_id", task.TaskID, "attempts", attempts, "err", err)
-		return w.failTask(ctx, task, errors.New(message), logger)
+		logger.Error("upload task gave up", "task_id", task.TaskID, "attempts", attempts, "failing_since", since)
+		return w.failWithMessage(ctx, task, message, err, logger)
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		message = "" // Not a problem yet: the instance that has the file will import it.
 	}
-	if updateErr := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskPending, message); updateErr != nil {
+	statusCtx, cancel := uploadStatusContext(ctx)
+	defer cancel()
+	if updateErr := w.tasks.UpdateStatus(statusCtx, task.TaskID, domain.TaskPending, withIncompleteNote(task, message)); updateErr != nil {
 		return fmt.Errorf("requeue import: %w", errors.Join(updateErr, err))
 	}
 	logger.Warn("upload task waits for another attempt", "task_id", task.TaskID, "attempts", attempts, "err", err)
@@ -631,6 +733,13 @@ func (w *UploadWorker) failTask(ctx context.Context, task domain.UploadTask, err
 	w.cleanupFile(task, logger)
 	logger.Error("upload task failed", "task_id", task.TaskID, "err", err)
 	return err
+}
+
+// failWithMessage ends an import with a message for the customer. err may name
+// internal hosts and goes to the log only.
+func (w *UploadWorker) failWithMessage(ctx context.Context, task domain.UploadTask, message string, err error, logger *slog.Logger) error {
+	logger.Error("upload task cannot go on", "task_id", task.TaskID, "err", err)
+	return w.failTask(ctx, task, errors.New(withIncompleteNote(task, message)), logger)
 }
 
 // cleanupFile removes the upload file after task reaches terminal state.

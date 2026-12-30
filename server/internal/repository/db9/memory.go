@@ -63,6 +63,9 @@ func (r *DB9MemoryRepo) Create(ctx context.Context, m *domain.Memory) error {
 		tagsJSON, nullJSON(m.Metadata), memoryType, nullString(m.AgentID), nullString(m.SessionID), m.AppID,
 		m.Version, nullString(m.UpdatedBy),
 	)
+	if isDuplicateKey(err) {
+		return fmt.Errorf("create memory: %w", domain.ErrDuplicateKey)
+	}
 	if err != nil {
 		return fmt.Errorf("create memory: %w", err)
 	}

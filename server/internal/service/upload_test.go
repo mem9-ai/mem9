@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/qiffang/mnemos/server/internal/domain"
 	"github.com/qiffang/mnemos/server/internal/encrypt"
@@ -566,7 +569,7 @@ func TestUploadWorkerRetriesWhatCanPassAndKeepsTheFile(t *testing.T) {
 	}{
 		"pool full":                     {&uploadTenantRepo{}, time.Hour, false, 0, 0, domain.TaskPending, unreachable},
 		"tenant lookup fails":           {&uploadTenantRepo{err: errors.New("dial tcp 10.0.0.1: refused")}, time.Hour, false, 4, time.Hour, domain.TaskPending, "The Space could not be looked up."},
-		"tenant is gone":                {&uploadTenantRepo{err: domain.ErrNotFound}, time.Hour, false, 0, 0, domain.TaskFailed, "resolve tenant: not found"},
+		"tenant is gone":                {&uploadTenantRepo{err: domain.ErrNotFound}, time.Hour, false, 0, 0, domain.TaskFailed, "The Space no longer exists."},
 		"file on another instance":      {&uploadTenantRepo{}, time.Hour, true, 4, time.Hour, domain.TaskPending, ""},
 		"short outage, old import":      {&uploadTenantRepo{}, 30 * 24 * time.Hour, false, 3, time.Minute, domain.TaskPending, unreachable},
 		"failing for a day":             {&uploadTenantRepo{}, 25 * time.Hour, false, 50, 24 * time.Hour, domain.TaskFailed, unreachable},
@@ -705,6 +708,74 @@ func TestFailedImportsGetOnlyTheSlotsOthersLeaveFree(t *testing.T) {
 	for _, task := range tasks[2:] {
 		if !strings.HasPrefix(task.TaskID, "failed-") {
 			t.Fatalf("claimed %s, want imports that are due again", task.TaskID)
+		}
+	}
+}
+
+func TestNothingAppliedMeansThePartCanBeImportedAgain(t *testing.T) {
+	added := []MemoryChange{{Type: MemoryChangeAdd, MemoryID: "m"}}
+	for name, tt := range map[string]struct {
+		result IngestResult
+		want   bool
+	}{
+		"extraction failed":     {IngestResult{Status: "failed"}, true},
+		"reconciliation failed": {IngestResult{Status: "partial", Warnings: 1}, true},
+		"nothing to remember":   {IngestResult{Status: "complete"}, false},
+		"complete":              {IngestResult{Status: "complete", Changes: added}, false},
+		"some facts failed":     {IngestResult{Status: "complete", Changes: added, Warnings: 1}, false},
+		"only a delete applied": {IngestResult{Status: "partial", Changes: []MemoryChange{{Type: MemoryChangeDelete, MemoryID: "m"}}, Warnings: 1}, false},
+	} {
+		if got := tt.result.NothingApplied(); got != tt.want {
+			t.Errorf("%s: NothingApplied() = %v, want %v", name, got, tt.want)
+		}
+	}
+}
+
+func TestIncompleteImportStaysMarkedToItsEnd(t *testing.T) {
+	repo := &uploadTaskStatusRepo{}
+	worker := &UploadWorker{tasks: repo}
+	ctx, task := context.Background(), domain.UploadTask{TaskID: "task-a"}
+	if err := worker.markIncomplete(ctx, &task, 0, 3, 1, slog.Default()); err != nil {
+		t.Fatal(err)
+	}
+	if repo.status != domain.TaskProcessing || repo.errorMsg != uploadIncompleteNote {
+		t.Fatalf("status %q with %q", repo.status, repo.errorMsg)
+	}
+	next := func() domain.UploadTask { return domain.UploadTask{TaskID: "task-a", ErrorMsg: repo.errorMsg} }
+	if err := worker.pauseTask(ctx, next(), 1, 3, slog.Default()); err != nil || repo.errorMsg != uploadIncompleteNote {
+		t.Fatalf("after a pause: %q, %v", repo.errorMsg, err)
+	}
+	want := "Imported 1 of 3 parts. The next part failed. " + uploadIncompleteNote
+	if err := worker.retryPart(ctx, next(), 1, 3, errors.New("db down"), slog.Default()); err != nil || repo.errorMsg != want {
+		t.Fatalf("after a failure: %q, %v", repo.errorMsg, err)
+	}
+	if got := incompleteNote(next()); got != uploadIncompleteNote {
+		t.Fatalf("at the end: %q", got)
+	}
+}
+
+func TestCanceledImportStillRecordsItsState(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	ctx, done := uploadStatusContext(canceled)
+	defer done()
+	if ctx.Err() != nil {
+		t.Fatal("the state cannot be recorded after a cancellation")
+	}
+	if _, bounded := ctx.Deadline(); !bounded {
+		t.Fatal("a stopping process could wait without a limit")
+	}
+}
+
+func TestInvalidDataIsNotRetried(t *testing.T) {
+	for err, want := range map[error]bool{
+		&mysql.MySQLError{Number: 1406}: true,
+		&mysql.MySQLError{Number: 1213}: false, // deadlock
+		&mysql.MySQLError{Number: 9005}: false, // region unavailable
+		context.DeadlineExceeded:        false,
+	} {
+		if got := isInvalidDataError(fmt.Errorf("bulk insert: %w", err)); got != want {
+			t.Errorf("isInvalidDataError(%v) = %v", err, got)
 		}
 	}
 }

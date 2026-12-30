@@ -58,7 +58,7 @@ func (r *MemoryRepo) Create(ctx context.Context, m *domain.Memory) error {
 			m.Version, nullString(m.UpdatedBy),
 		)
 		if err != nil {
-			return fmt.Errorf("create memory: %w", err)
+			return createMemoryError(err)
 		}
 		return nil
 	}
@@ -70,9 +70,17 @@ func (r *MemoryRepo) Create(ctx context.Context, m *domain.Memory) error {
 		m.Version, nullString(m.UpdatedBy),
 	)
 	if err != nil {
-		return fmt.Errorf("create memory: %w", err)
+		return createMemoryError(err)
 	}
 	return nil
+}
+
+func createMemoryError(err error) error {
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+		return fmt.Errorf("create memory: %w", domain.ErrDuplicateKey)
+	}
+	return fmt.Errorf("create memory: %w", err)
 }
 
 func (r *MemoryRepo) GetByID(ctx context.Context, id string) (*domain.Memory, error) {

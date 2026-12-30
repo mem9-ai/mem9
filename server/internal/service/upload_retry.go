@@ -8,6 +8,9 @@ import (
 const (
 	uploadRetryBase = 30 * time.Second
 	uploadRetryMax  = 5 * time.Minute
+	// uploadPartRetryMax is longer, because an attempt of a session part can cost LLM
+	// calls.
+	uploadPartRetryMax = time.Hour
 	// uploadRetryLimit is how long an import may fail on this instance without any
 	// progress before it ends.
 	uploadRetryLimit = 24 * time.Hour
