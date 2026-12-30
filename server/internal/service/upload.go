@@ -295,6 +295,12 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 	if logger == nil {
 		logger = slog.Default()
 	}
+	// The last recorded part of an interrupted session import is skipped and may be
+	// missing. Every state recorded from here on says so.
+	if task.FileType == domain.FileTypeSession && task.DoneChunks > 0 && strings.Contains(task.ErrorMsg, domain.UploadInterruptedNote) {
+		logger.Warn("upload was interrupted; its last recorded part may be missing", "task_id", task.TaskID, "part", task.DoneChunks)
+		task.ErrorMsg = uploadIncompleteNote
+	}
 
 	// Per-task timeout to prevent indefinite blocking.
 	// Use parent ctx for terminal status updates so they succeed even after timeout.
@@ -389,11 +395,6 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 		// Record each part before its work. If the process dies in the middle, the
 		// part is skipped, because ingesting it again could store facts twice. The
 		// import then says that it may be incomplete.
-		if doneChunks > 0 && strings.Contains(task.ErrorMsg, domain.UploadInterruptedNote) {
-			if err := w.markIncomplete(ctx, &task, doneChunks-1, len(chunks), 0, logger); err != nil {
-				return err
-			}
-		}
 		for i, chunk := range chunks {
 			if i < doneChunks {
 				continue
@@ -539,8 +540,10 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 	default:
 		return w.failTask(ctx, task, fmt.Errorf("unsupported file type %q", task.FileType), logger)
 	}
-	// Use parent ctx for terminal status update so it succeeds even after taskCtx timeout
-	if err := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskDone, incompleteNote(task)); err != nil {
+	// Not taskCtx: the end is recorded even after its timeout or a cancellation.
+	statusCtx, cancelStatus := uploadStatusContext(ctx)
+	defer cancelStatus()
+	if err := w.tasks.UpdateStatus(statusCtx, task.TaskID, domain.TaskDone, incompleteNote(task)); err != nil {
 		// Task succeeded but finalization failed - do NOT delete file so retry is possible
 		logger.Error("task completed but status update failed - file retained for retry", "task_id", task.TaskID, "err", err)
 		return fmt.Errorf("update task status done: %w", err)

@@ -778,6 +778,29 @@ func TestIncompleteImportStaysMarkedToItsEnd(t *testing.T) {
 	}
 }
 
+func TestInterruptedImportStaysMarkedWhenItCannotStart(t *testing.T) {
+	for name, tt := range map[string]struct {
+		fileType domain.FileType
+		done     int
+		want     string
+	}{
+		"session part in doubt":   {domain.FileTypeSession, 2, uploadIncompleteNote},
+		"nothing was started":     {domain.FileTypeSession, 0, ""},
+		"memory parts are atomic": {domain.FileTypeMemory, 2, ""},
+	} {
+		repo := &uploadTaskStatusRepo{}
+		worker := &UploadWorker{tasks: repo, tenants: &uploadTenantRepo{}}
+		// The file is on another instance.
+		_ = worker.processTask(context.Background(), domain.UploadTask{
+			TaskID: "task-a", FileType: tt.fileType, DoneChunks: tt.done, ErrorMsg: domain.UploadInterruptedNote,
+			FilePath: filepath.Join(t.TempDir(), "missing.json"), CreatedAt: time.Now(),
+		})
+		if repo.status != domain.TaskPending || repo.errorMsg != tt.want {
+			t.Errorf("%s: status %q with %q, want pending with %q", name, repo.status, repo.errorMsg, tt.want)
+		}
+	}
+}
+
 func TestCanceledImportStillRecordsItsState(t *testing.T) {
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
