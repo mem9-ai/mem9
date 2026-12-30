@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/qiffang/mnemos/server/internal/domain"
 )
+
 type UploadTaskRepoImpl struct {
 	db *sql.DB
 }
@@ -95,16 +97,23 @@ func (r *UploadTaskRepoImpl) UpdateTotalChunks(ctx context.Context, taskID strin
 	return nil
 }
 
-func (r *UploadTaskRepoImpl) FetchPending(ctx context.Context, limit int) ([]domain.UploadTask, error) {
+func (r *UploadTaskRepoImpl) FetchPending(ctx context.Context, limit int, exclude []string) ([]domain.UploadTask, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("fetch pending upload tasks begin tx: %w", err)
 	}
 	defer tx.Rollback()
 
+	filter, args := "", make([]any, 0, len(exclude)+1)
+	if len(exclude) > 0 {
+		filter = ` AND task_id NOT IN (?` + strings.Repeat(`, ?`, len(exclude)-1) + `)`
+		for _, id := range exclude {
+			args = append(args, id)
+		}
+	}
 	rows, err := tx.QueryContext(ctx,
-		`SELECT `+uploadTaskColumns+` FROM upload_tasks WHERE status = 'pending' ORDER BY created_at LIMIT ? FOR UPDATE SKIP LOCKED`,
-		limit,
+		`SELECT `+uploadTaskColumns+` FROM upload_tasks WHERE status = 'pending'`+filter+` ORDER BY created_at LIMIT ? FOR UPDATE SKIP LOCKED`,
+		append(args, limit)...,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("fetch pending upload tasks: %w", err)
@@ -127,20 +136,31 @@ func (r *UploadTaskRepoImpl) FetchPending(ctx context.Context, limit int) ([]dom
 		return nil, fmt.Errorf("fetch pending upload tasks: %w", err)
 	}
 
+	// TiDB accepts FOR UPDATE SKIP LOCKED but does not lock with it, so another
+	// instance may have read the same rows. Whoever changes the status owns the task.
+	// done_chunks must still be what was read, or a done part would run again.
+	claimed := tasks[:0]
 	for _, task := range tasks {
-		_, err := tx.ExecContext(ctx,
-			`UPDATE upload_tasks SET status = 'processing', updated_at = NOW() WHERE task_id = ?`,
-			task.TaskID,
+		result, err := tx.ExecContext(ctx,
+			`UPDATE upload_tasks SET status = 'processing', updated_at = NOW() WHERE task_id = ? AND status = 'pending' AND done_chunks = ?`,
+			task.TaskID, task.DoneChunks,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("mark upload task processing: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return nil, fmt.Errorf("mark upload task processing: %w", err)
+		}
+		if changed == 1 {
+			claimed = append(claimed, task)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("fetch pending upload tasks commit: %w", err)
 	}
-	return tasks, nil
+	return claimed, nil
 }
 
 // ResetProcessing resets tasks stuck in 'processing' longer than the given
@@ -149,8 +169,8 @@ func (r *UploadTaskRepoImpl) FetchPending(ctx context.Context, limit int) ([]dom
 // by other instances.
 func (r *UploadTaskRepoImpl) ResetProcessing(ctx context.Context, staleTimeout time.Duration) (int64, error) {
 	result, err := r.db.ExecContext(ctx,
-		`UPDATE upload_tasks SET status = 'pending', updated_at = NOW() WHERE status = 'processing' AND updated_at < ?`,
-		time.Now().Add(-staleTimeout),
+		`UPDATE upload_tasks SET status = 'pending', updated_at = NOW() WHERE status = 'processing' AND updated_at < NOW() - INTERVAL ? SECOND`,
+		int64(staleTimeout.Seconds()),
 	)
 	if err != nil {
 		return 0, fmt.Errorf("reset upload task processing: %w", err)

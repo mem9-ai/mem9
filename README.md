@@ -264,7 +264,7 @@ Minimal runtime config is `MNEMO_DSN`, `MNEMO_SPACE_CREDENTIAL_KEYRING_FILE` and
 | `MNEMO_RATE_BURST` | No | `200` | Burst size |
 | `MNEMO_PROVISION_RATE_PER_MINUTE` | No | `3` | Tenant creation requests/minute per source IP, independently per server process; positive and finite |
 | `MNEMO_PROVISION_RATE_BURST` | No | `2` | Tenant creation burst size; positive |
-| `MNEMO_UPLOAD_DIR` | No | `./uploads` | Directory used for uploaded file storage |
+| `MNEMO_UPLOAD_DIR` | No | `./uploads` | Directory for uploaded files until they are imported. It must survive restarts, or waiting imports lose their files. With several instances, share it between them; otherwise only the instance that received a file can import it |
 | `MNEMO_WORKER_CONCURRENCY` | No | `5` | Parallelism for async upload ingest workers |
 | `MNEMO_UTM_ENABLED` | No | `false` | Enable UTM campaign tracking. When enabled, `utm_*` query params on provisioning requests are stored in the control-plane DB. Requires the `tenant_utm` table to exist |
 | `MNEMO_ENV` | No | `development` | Deployment environment. Controls the default CORS origin set (`https://mem9.ai` in production; `https://mem9.ai,http://localhost:4321,http://127.0.0.1:4321` in development). Also settable via `APP_ENV` |

@@ -32,6 +32,18 @@ const uploadMemoryBatchSize = 100
 // close underneath a running import.
 const defaultTaskTimeout = 30 * time.Minute
 
+// uploadTurn is how long an import runs before it lets others go first. It stays
+// below defaultTaskTimeout, so a long import pauses between two parts instead of
+// running into the timeout inside one.
+const uploadTurn = 15 * time.Minute
+
+// An import in processing without progress for staleUploadTimeout was abandoned by
+// an instance that stopped. Every instance looks for such imports.
+const (
+	staleUploadTimeout  = defaultTaskTimeout + 5*time.Minute
+	staleUploadInterval = 5 * time.Minute
+)
+
 // SessionFile is the expected JSON format for session file uploads.
 type SessionFile struct {
 	AgentID     string          `json:"agent_id"`
@@ -122,6 +134,7 @@ type UploadWorker struct {
 	ingestOpts   []IngestOption
 	stop         chan struct{}
 	stopOnce     sync.Once
+	retries      uploadRetries
 }
 
 // NewUploadWorker creates a new UploadWorker.
@@ -193,16 +206,16 @@ func (w *UploadWorker) Run(ctx context.Context) error {
 	logger.Info("upload worker started")
 	defer logger.Info("upload worker stopped")
 
-	resetCount, err := w.tasks.ResetProcessing(ctx, defaultTaskTimeout)
-	if err != nil {
-		return fmt.Errorf("reset processing tasks: %w", err)
-	}
-	if resetCount > 0 {
-		logger.Info("reset processing upload tasks", "count", resetCount)
-	}
-
+	w.resetStale(ctx, logger)
+	staleTicker := time.NewTicker(staleUploadInterval)
+	defer staleTicker.Stop()
 	ticker := time.NewTicker(w.pollInterval)
 	defer ticker.Stop()
+
+	// Each import takes one slot, so a long one does not hold up the others.
+	slots := make(chan struct{}, w.concurrency)
+	var running sync.WaitGroup
+	defer running.Wait()
 
 	for {
 		select {
@@ -210,11 +223,17 @@ func (w *UploadWorker) Run(ctx context.Context) error {
 			return nil
 		case <-w.stop:
 			return nil
+		case <-staleTicker.C:
+			w.resetStale(ctx, logger)
 		case <-ticker.C:
 			if w.stopping() { // Both were ready.
 				return nil
 			}
-			tasks, err := w.tasks.FetchPending(ctx, w.concurrency)
+			free := cap(slots) - len(slots)
+			if free == 0 {
+				continue
+			}
+			tasks, err := w.claim(ctx, free)
 			if err != nil {
 				logger.Error("fetch pending upload tasks failed", "err", err)
 				continue
@@ -223,18 +242,48 @@ func (w *UploadWorker) Run(ctx context.Context) error {
 				continue
 			}
 			logger.Info("processing upload tasks", "count", len(tasks))
-			var wg sync.WaitGroup
 			for _, task := range tasks {
-				wg.Add(1)
-				go func(t domain.UploadTask) {
-					defer wg.Done()
-					if err := w.processTask(ctx, t); err != nil {
-						logger.Error("task processing error", "task_id", t.TaskID, "err", err)
+				slots <- struct{}{}
+				running.Add(1)
+				w.retries.start(task.TaskID)
+				go func() {
+					defer func() {
+						w.retries.finish(task.TaskID)
+						<-slots
+						running.Done()
+					}()
+					if err := w.processTask(ctx, task); err != nil {
+						logger.Error("task processing error", "task_id", task.TaskID, "err", err)
 					}
-				}(task)
+				}()
 			}
-			wg.Wait()
 		}
+	}
+}
+
+// claim takes up to limit imports. Imports that failed here before get only the
+// slots that others leave free, however many there are.
+func (w *UploadWorker) claim(ctx context.Context, limit int) ([]domain.UploadTask, error) {
+	waiting, all := w.retries.excluded(time.Now())
+	tasks, err := w.tasks.FetchPending(ctx, limit, all)
+	if err != nil || len(tasks) == limit || len(all) == len(waiting) {
+		return tasks, err
+	}
+	again, err := w.tasks.FetchPending(ctx, limit-len(tasks), waiting)
+	if err != nil && len(tasks) > 0 {
+		return tasks, nil // Run what is claimed; the next poll reports the error.
+	}
+	return append(tasks, again...), err
+}
+
+func (w *UploadWorker) resetStale(ctx context.Context, logger *slog.Logger) {
+	count, err := w.tasks.ResetProcessing(ctx, staleUploadTimeout)
+	if err != nil {
+		logger.Error("reset abandoned upload tasks failed", "err", err)
+		return
+	}
+	if count > 0 {
+		logger.Info("reset abandoned upload tasks", "count", count)
 	}
 }
 
@@ -248,11 +297,24 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 	// Use parent ctx for terminal status updates so they succeed even after timeout.
 	taskCtx, cancel := context.WithTimeout(ctx, defaultTaskTimeout)
 	defer cancel()
+	turnEnds := time.Now().Add(uploadTurn)
+
+	// Look for the file first: without it there is no reason to open the database.
+	data, err := os.ReadFile(task.FilePath)
+	if os.IsNotExist(err) {
+		// Another instance may have it.
+		return w.retryTask(ctx, task, "The uploaded file is no longer available. Upload it again.", err, logger)
+	}
+	if err != nil {
+		return w.retryTask(ctx, task, "The uploaded file could not be read.", err, logger)
+	}
 
 	tenantInfo, err := w.tenants.GetByID(taskCtx, task.TenantID)
-	if err != nil {
-		// Use parent ctx for failTask so status update succeeds even after timeout
+	if errors.Is(err, domain.ErrNotFound) {
 		return w.failTask(ctx, task, fmt.Errorf("resolve tenant: %w", err), logger)
+	}
+	if err != nil {
+		return w.retryTask(ctx, task, "The Space could not be looked up.", err, logger)
 	}
 
 	// Decrypt password before using
@@ -269,32 +331,18 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 	tenantInfo.DBPassword = decryptedPassword
 
 	db, err := w.pool.Get(taskCtx, tenantInfo.ID, tenantInfo.DSNForBackend(w.pool.Backend()))
-	if errors.Is(err, tenant.ErrPoolFull) {
-		// Other tenants hold every slot. The file is fine, so keep it and try later.
-		return w.requeueTask(ctx, task, fmt.Errorf("get tenant db: %w", err), logger)
-	}
-	if err != nil {
+	if errors.Is(err, domain.ErrSchemaIncompatible) {
 		return w.failTask(ctx, task, fmt.Errorf("get tenant db: %w", err), logger)
 	}
+	if err != nil {
+		return w.retryTask(ctx, task, "The Space database could not be reached.", err, logger)
+	}
 	if err := w.ensureRuntimeSchema(taskCtx, db); err != nil {
-		return w.requeueTask(ctx, task, fmt.Errorf("ensure runtime schema: %w", err), logger)
+		return w.retryTask(ctx, task, "The Space database is not ready.", err, logger)
 	}
 
 	memRepo := repository.NewMemoryRepo(w.pool.Backend(), db, w.autoModel, w.ftsEnabled, logsafe.ClusterIDForTenant(tenantInfo.ClusterID, tenantInfo.ID))
 	ingestSvc := NewIngestService(memRepo, w.llmClient, w.embedder, w.autoModel, w.mode, w.ingestOpts...)
-
-	data, err := os.ReadFile(task.FilePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// File not on this instance — requeue so the instance that has the file can pick it up.
-			logger.Info("upload file not found locally, requeueing task", "task_id", task.TaskID, "path", task.FilePath)
-			if reqErr := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskPending, ""); reqErr != nil {
-				logger.Error("failed to requeue task", "task_id", task.TaskID, "err", reqErr)
-			}
-			return nil
-		}
-		return w.failTask(ctx, task, fmt.Errorf("read upload file: %w", err), logger)
-	}
 
 	doneChunks := task.DoneChunks
 	agentName := task.AgentID
@@ -324,7 +372,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 		// Handle empty file: mark done immediately
 		if len(chunks) == 0 {
 			if err := w.tasks.UpdateTotalChunks(taskCtx, task.TaskID, 0); err != nil {
-				return w.failTask(ctx, task, fmt.Errorf("update total chunks: %w", err), logger)
+				return w.retryTask(ctx, task, "The import could not be started.", err, logger)
 			}
 			// Empty file: skip to done
 			break
@@ -332,7 +380,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 
 		// Set total_chunks after parsing so progress reporting works correctly.
 		if err := w.tasks.UpdateTotalChunks(taskCtx, task.TaskID, len(chunks)); err != nil {
-			return w.failTask(ctx, task, fmt.Errorf("update total chunks: %w", err), logger)
+			return w.retryTask(ctx, task, "The import could not be started.", err, logger)
 		}
 
 		// Process chunks with checkpoint-before-work pattern to prevent duplicates on crash.
@@ -341,7 +389,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 			if i < doneChunks {
 				continue // Already processed before crash
 			}
-			if w.stopping() {
+			if w.stopping() || time.Now().After(turnEnds) {
 				return w.pauseTask(ctx, task, i, len(chunks), logger)
 			}
 			// Checkpoint: mark this chunk as "in progress" before doing work.
@@ -381,7 +429,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 		// Handle empty file: mark done immediately
 		if len(file.Memories) == 0 {
 			if err := w.tasks.UpdateTotalChunks(taskCtx, task.TaskID, 0); err != nil {
-				return w.failTask(ctx, task, fmt.Errorf("update total chunks: %w", err), logger)
+				return w.retryTask(ctx, task, "The import could not be started.", err, logger)
 			}
 			// Empty file: skip to done
 			break
@@ -390,7 +438,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 		// Set total_chunks after parsing so progress reporting works correctly.
 		totalBatches := (len(file.Memories) + uploadMemoryBatchSize - 1) / uploadMemoryBatchSize
 		if err := w.tasks.UpdateTotalChunks(taskCtx, task.TaskID, totalBatches); err != nil {
-			return w.failTask(ctx, task, fmt.Errorf("update total chunks: %w", err), logger)
+			return w.retryTask(ctx, task, "The import could not be started.", err, logger)
 		}
 
 		// Process batches with checkpoint-before-work pattern to prevent duplicates on crash.
@@ -400,7 +448,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 				batchIdx++
 				continue // Already processed before crash
 			}
-			if w.stopping() {
+			if w.stopping() || time.Now().After(turnEnds) {
 				return w.pauseTask(ctx, task, batchIdx, totalBatches, logger)
 			}
 			// Checkpoint: mark this batch as "in progress" before doing work.
@@ -473,6 +521,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 		return fmt.Errorf("update task status done: %w", err)
 	}
 
+	w.retries.forget(task.TaskID)
 	// Only delete file after successful finalization
 	w.cleanupFile(task, logger)
 	logger.Info("upload task completed", "task_id", task.TaskID)
@@ -502,26 +551,41 @@ func (w *UploadWorker) ensureRuntimeSchema(ctx context.Context, db *sql.DB) erro
 	}
 }
 
-// pauseTask puts an import back into the queue because the process stops. Its done
-// parts are recorded already, so the next worker goes on after them.
+// pauseTask puts an import back into the queue between two parts, because the
+// process stops or other imports should have a turn. Its done parts are recorded
+// already, so the next worker goes on after them.
 func (w *UploadWorker) pauseTask(ctx context.Context, task domain.UploadTask, done, total int, logger *slog.Logger) error {
+	w.retries.yield(task.TaskID, time.Now())
 	if err := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskPending, ""); err != nil {
-		return fmt.Errorf("requeue import paused by shutdown: %w", err)
+		return fmt.Errorf("requeue paused import: %w", err)
 	}
-	logger.Info("upload task paused by shutdown", "task_id", task.TaskID, "done_chunks", done, "total_chunks", total)
+	logger.Info("upload task paused", "task_id", task.TaskID, "done_chunks", done, "total_chunks", total)
 	return nil
 }
 
-func (w *UploadWorker) requeueTask(ctx context.Context, task domain.UploadTask, err error, logger *slog.Logger) error {
-	if logger == nil {
-		logger = slog.Default()
+// retryTask puts an import back into the queue after a failure that can pass, and
+// keeps its file. Call it only before the import has started a part. This instance
+// waits before it tries again, so the import does not hold up others. message is
+// shown to the customer; err may name internal hosts and goes to the log only.
+func (w *UploadWorker) retryTask(ctx context.Context, task domain.UploadTask, message string, err error, logger *slog.Logger) error {
+	now := time.Now()
+	attempts, since := w.retries.failed(task.TaskID, task.DoneChunks, now, uploadRetryMax)
+	limit := uploadRetryLimit
+	if errors.Is(err, os.ErrNotExist) {
+		limit = uploadMissingLimit
 	}
-	if updateErr := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskPending, ""); updateErr != nil {
-		logger.Error("failed to requeue upload task", "task_id", task.TaskID, "err", updateErr)
-		return err
+	if now.Sub(since) >= limit || attempts >= uploadAgeMinAttempts && now.Sub(task.CreatedAt) >= uploadAgeLimit {
+		logger.Error("upload task gave up", "task_id", task.TaskID, "attempts", attempts, "err", err)
+		return w.failTask(ctx, task, errors.New(message), logger)
 	}
-	logger.Warn("upload task requeued", "task_id", task.TaskID, "err", err)
-	return err
+	if errors.Is(err, os.ErrNotExist) {
+		message = "" // Not a problem yet: the instance that has the file will import it.
+	}
+	if updateErr := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskPending, message); updateErr != nil {
+		return fmt.Errorf("requeue import: %w", errors.Join(updateErr, err))
+	}
+	logger.Warn("upload task waits for another attempt", "task_id", task.TaskID, "attempts", attempts, "err", err)
+	return nil
 }
 
 func (w *UploadWorker) recordActivityOnly(tenantID string) {
@@ -556,6 +620,7 @@ func (w *UploadWorker) failTask(ctx context.Context, task domain.UploadTask, err
 	if logger == nil {
 		logger = slog.Default()
 	}
+	w.retries.forget(task.TaskID)
 	// Update status first, then cleanup file - ensures terminal state is durable
 	if updateErr := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskFailed, err.Error()); updateErr != nil {
 		logger.Error("failed to update upload task status", "task_id", task.TaskID, "err", updateErr)

@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/qiffang/mnemos/server/internal/domain"
 )
@@ -34,8 +37,19 @@ func clampFetchPendingLimit(limit int) int {
 	return limit
 }
 
-func buildFetchPendingQuery(limit int) string {
-	return fmt.Sprintf(`SELECT %s FROM upload_tasks WHERE status = 'pending' ORDER BY created_at LIMIT %d FOR UPDATE SKIP LOCKED`, uploadTaskColumns, clampFetchPendingLimit(limit))
+func buildFetchPendingQuery(limit int, exclude []string) string {
+	// Task IDs are UUIDs. Inline only those, for the reason given in FetchPending.
+	var quoted []string
+	for _, id := range exclude {
+		if uuid.Validate(id) == nil {
+			quoted = append(quoted, "'"+id+"'")
+		}
+	}
+	filter := ""
+	if len(quoted) > 0 {
+		filter = " AND task_id NOT IN (" + strings.Join(quoted, ", ") + ")"
+	}
+	return fmt.Sprintf(`SELECT %s FROM upload_tasks WHERE status = 'pending'%s ORDER BY created_at LIMIT %d FOR UPDATE SKIP LOCKED`, uploadTaskColumns, filter, clampFetchPendingLimit(limit))
 }
 
 func (r *UploadTaskRepoImpl) Create(ctx context.Context, task *domain.UploadTask) error {
@@ -115,7 +129,7 @@ func (r *UploadTaskRepoImpl) UpdateTotalChunks(ctx context.Context, taskID strin
 	return nil
 }
 
-func (r *UploadTaskRepoImpl) FetchPending(ctx context.Context, limit int) ([]domain.UploadTask, error) {
+func (r *UploadTaskRepoImpl) FetchPending(ctx context.Context, limit int, exclude []string) ([]domain.UploadTask, error) {
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, fmt.Errorf("fetch pending upload tasks begin tx: %w", err)
@@ -128,7 +142,7 @@ func (r *UploadTaskRepoImpl) FetchPending(ctx context.Context, limit int) ([]dom
 	// inline a trusted integer constant into SQL.
 	// NOTE: keep this in db9 backend only. The postgres backend should keep
 	// parameterized LIMIT for standard PostgreSQL compatibility.
-	query := buildFetchPendingQuery(limit)
+	query := buildFetchPendingQuery(limit, exclude)
 	rows, err := tx.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("fetch pending upload tasks: %w", err)
@@ -151,26 +165,36 @@ func (r *UploadTaskRepoImpl) FetchPending(ctx context.Context, limit int) ([]dom
 		return nil, fmt.Errorf("fetch pending upload tasks: %w", err)
 	}
 
+	// Whoever changes the status owns the task.
+	// done_chunks must still be what was read, or a done part would run again.
+	claimed := tasks[:0]
 	for _, task := range tasks {
-		_, err := tx.ExecContext(ctx,
-			`UPDATE upload_tasks SET status = 'processing', updated_at = NOW() WHERE task_id = $1`,
-			task.TaskID,
+		result, err := tx.ExecContext(ctx,
+			`UPDATE upload_tasks SET status = 'processing', updated_at = NOW() WHERE task_id = $1 AND status = 'pending' AND done_chunks = $2`,
+			task.TaskID, task.DoneChunks,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("mark upload task processing: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return nil, fmt.Errorf("mark upload task processing: %w", err)
+		}
+		if changed == 1 {
+			claimed = append(claimed, task)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("fetch pending upload tasks commit: %w", err)
 	}
-	return tasks, nil
+	return claimed, nil
 }
 
 func (r *UploadTaskRepoImpl) ResetProcessing(ctx context.Context, staleTimeout time.Duration) (int64, error) {
 	result, err := r.db.ExecContext(ctx,
-		`UPDATE upload_tasks SET status = 'pending', updated_at = NOW() WHERE status = 'processing' AND updated_at < $1`,
-		time.Now().Add(-staleTimeout),
+		`UPDATE upload_tasks SET status = 'pending', updated_at = NOW() WHERE status = 'processing' AND updated_at < NOW() - $1::int * INTERVAL '1 second'`,
+		int64(staleTimeout.Seconds()),
 	)
 	if err != nil {
 		return 0, fmt.Errorf("reset upload task processing: %w", err)

@@ -25,7 +25,7 @@ func TestBuildFetchPendingQueryUsesClampedInlineLimit(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			query := buildFetchPendingQuery(tt.input)
+			query := buildFetchPendingQuery(tt.input, nil)
 			wantLimit := fmt.Sprintf("LIMIT %d", tt.expected)
 			if !strings.Contains(query, wantLimit) {
 				t.Fatalf("expected query to contain %q, got %q", wantLimit, query)
@@ -37,5 +37,16 @@ func TestBuildFetchPendingQueryUsesClampedInlineLimit(t *testing.T) {
 				t.Fatalf("expected lock clause in query: %q", query)
 			}
 		})
+	}
+}
+
+func TestBuildFetchPendingQueryInlinesOnlyTaskIDs(t *testing.T) {
+	const id = "0b9d8f3e-6c1c-4e53-8f86-0f1d3f1c7a11"
+	query := buildFetchPendingQuery(5, []string{id, "x'); DROP TABLE upload_tasks; --"})
+	if !strings.Contains(query, "AND task_id NOT IN ('"+id+"') ORDER BY") || strings.Contains(query, "DROP") {
+		t.Fatalf("query = %q", query)
+	}
+	if query := buildFetchPendingQuery(5, []string{"not-a-task"}); strings.Contains(query, "NOT IN") {
+		t.Fatalf("query with nothing to exclude = %q", query)
 	}
 }

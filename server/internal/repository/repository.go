@@ -95,7 +95,9 @@ type UploadTaskRepo interface {
 	UpdateStatus(ctx context.Context, taskID string, status domain.TaskStatus, errorMsg string) error
 	UpdateProgress(ctx context.Context, taskID string, doneChunks int) error
 	UpdateTotalChunks(ctx context.Context, taskID string, totalChunks int) error
-	FetchPending(ctx context.Context, limit int) ([]domain.UploadTask, error)
+	// FetchPending claims up to limit pending tasks, oldest first, except the
+	// excluded ones.
+	FetchPending(ctx context.Context, limit int, exclude []string) ([]domain.UploadTask, error)
 	ResetProcessing(ctx context.Context, staleTimeout time.Duration) (int64, error)
 }
 
