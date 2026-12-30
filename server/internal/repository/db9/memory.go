@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -63,6 +64,9 @@ func (r *DB9MemoryRepo) Create(ctx context.Context, m *domain.Memory) error {
 		tagsJSON, nullJSON(m.Metadata), memoryType, nullString(m.AgentID), nullString(m.SessionID), m.AppID,
 		m.Version, nullString(m.UpdatedBy),
 	)
+	if isDuplicateKey(err) {
+		return fmt.Errorf("create memory: %w", domain.ErrDuplicateKey)
+	}
 	if err != nil {
 		return fmt.Errorf("create memory: %w", err)
 	}
@@ -411,10 +415,8 @@ func nullJSON(data json.RawMessage) any {
 }
 
 func isDuplicateKey(err error) bool {
-	if err == nil {
-		return false
-	}
-	return strings.Contains(err.Error(), "23505") || strings.Contains(err.Error(), "duplicate key")
+	var pgErr interface{ SQLState() string }
+	return errors.As(err, &pgErr) && pgErr.SQLState() == "23505"
 }
 
 func (r *DB9MemoryRepo) NearDupSearch(ctx context.Context, queryText string, f domain.MemoryFilter) (string, float64, error) {

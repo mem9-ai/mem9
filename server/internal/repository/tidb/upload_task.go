@@ -169,8 +169,9 @@ func (r *UploadTaskRepoImpl) FetchPending(ctx context.Context, limit int, exclud
 // by other instances.
 func (r *UploadTaskRepoImpl) ResetProcessing(ctx context.Context, staleTimeout time.Duration) (int64, error) {
 	result, err := r.db.ExecContext(ctx,
-		`UPDATE upload_tasks SET status = 'pending', updated_at = NOW() WHERE status = 'processing' AND updated_at < NOW() - INTERVAL ? SECOND`,
-		int64(staleTimeout.Seconds()),
+		`UPDATE upload_tasks SET status = 'pending', error_msg = TRIM(CONCAT(COALESCE(error_msg, ''), ' ', ?)), updated_at = NOW()
+		 WHERE status = 'processing' AND updated_at < NOW() - INTERVAL ? SECOND`,
+		domain.UploadInterruptedNote, int64(staleTimeout.Seconds()),
 	)
 	if err != nil {
 		return 0, fmt.Errorf("reset upload task processing: %w", err)

@@ -33,3 +33,7 @@ type UploadTask struct {
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
 }
+
+// UploadInterruptedNote is added to the message of an import that an instance left
+// behind. Its last recorded part may be missing.
+const UploadInterruptedNote = "The import was interrupted."

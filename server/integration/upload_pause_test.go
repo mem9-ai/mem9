@@ -3,16 +3,22 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +26,7 @@ import (
 
 	"github.com/qiffang/mnemos/server/internal/domain"
 	"github.com/qiffang/mnemos/server/internal/encrypt"
+	"github.com/qiffang/mnemos/server/internal/llm"
 	"github.com/qiffang/mnemos/server/internal/repository"
 	"github.com/qiffang/mnemos/server/internal/service"
 	"github.com/qiffang/mnemos/server/internal/tenant"
@@ -95,6 +102,11 @@ func (f *importFixture) add(t *testing.T, ctx context.Context, taskID string, co
 func (f *importFixture) runUntilDone(t *testing.T, ctx context.Context, taskID string) {
 	t.Helper()
 	worker := f.worker(f.tasks)
+	f.stopWhenEnded(ctx, worker, taskID)
+	must(t, worker.Run(ctx))
+}
+
+func (f *importFixture) stopWhenEnded(ctx context.Context, worker *service.UploadWorker, taskID string) {
 	go func() {
 		defer worker.Stop()
 		for ctx.Err() == nil {
@@ -104,7 +116,6 @@ func (f *importFixture) runUntilDone(t *testing.T, ctx context.Context, taskID s
 			time.Sleep(500 * time.Millisecond)
 		}
 	}()
-	must(t, worker.Run(ctx))
 }
 
 func (f *importFixture) check(t *testing.T, ctx context.Context, when, taskID string, status domain.TaskStatus, done, memories int) {
@@ -219,5 +230,130 @@ func TestOneImportIsClaimedOnce(t *testing.T) {
 		if n != 1 {
 			t.Errorf("%s was claimed %d times", id, n)
 		}
+	}
+}
+
+// failProgressOnce loses the answer of the second progress update, after the part
+// itself was stored.
+type failProgressOnce struct {
+	repository.UploadTaskRepo
+	calls int
+}
+
+func (r *failProgressOnce) UpdateProgress(ctx context.Context, taskID string, done int) error {
+	if r.calls++; r.calls == 2 {
+		return errors.New("control-plane database went away")
+	}
+	return r.UploadTaskRepo.UpdateProgress(ctx, taskID, done)
+}
+
+func TestStoredPartIsNotImportedTwice(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	f := newImportFixture(t, ctx)
+	f.add(t, ctx, "task-1", 250)
+
+	repo := &failProgressOnce{UploadTaskRepo: f.tasks}
+	first := f.worker(repo)
+	f.stopWhenPending(ctx, first, "task-1")
+	must(t, first.Run(ctx))
+	f.check(t, ctx, "after the lost answer", "task-1", domain.TaskPending, 1, 200)
+	f.checkError(t, ctx, "task-1", "Imported 1 of 3 parts. The next part failed.")
+
+	f.runUntilDone(t, ctx, "task-1")
+	f.check(t, ctx, "at the end", "task-1", domain.TaskDone, 3, 250)
+	f.checkError(t, ctx, "task-1", "")
+}
+
+// stopWhenPending stops worker once the import has started and is pending again.
+func (f *importFixture) stopWhenPending(ctx context.Context, worker *service.UploadWorker, taskID string) {
+	go func() {
+		defer worker.Stop()
+		for ctx.Err() == nil {
+			if task, err := f.tasks.GetByID(ctx, taskID); err == nil && task.Status == domain.TaskPending && task.ErrorMsg != "" {
+				return
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}()
+}
+
+func (f *importFixture) checkError(t *testing.T, ctx context.Context, taskID, want string) {
+	t.Helper()
+	task, err := f.tasks.GetByID(ctx, taskID)
+	must(t, err)
+	if task.ErrorMsg != want {
+		t.Fatalf("the customer sees %q, want %q", task.ErrorMsg, want)
+	}
+}
+
+func TestSessionImportTellsWhatItCouldNotStore(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	f := newImportFixture(t, ctx)
+
+	var calls atomic.Int32
+	var broken atomic.Bool
+	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if broken.Load() && bytes.Contains(body, []byte("SECOND PART")) {
+			http.Error(w, "overloaded", http.StatusInternalServerError)
+			return
+		}
+		type fact struct {
+			Text string `json:"text"`
+		}
+		facts := []fact{{Text: fmt.Sprintf("The user owns boat number %d", calls.Add(1))}}
+		content, _ := json.Marshal(map[string]any{"facts": facts, "memory": []any{}})
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]any{"role": "assistant", "content": string(content)}}}})
+	}))
+	defer model.Close()
+	client := llm.New(llm.Config{APIKey: "x", BaseURL: model.URL, Model: "x"})
+	worker := func() *service.UploadWorker {
+		return service.NewUploadWorker(f.tasks, f.tenants, f.pool, nil, client, "", 0, 8, false, service.ModeSmart, slog.Default(), 1, encrypt.NewPlainEncryptor(), nil)
+	}
+
+	messages := make([]map[string]string, 100) // two parts
+	for i := range messages {
+		messages[i] = map[string]string{"role": "user", "content": fmt.Sprint("message ", i)}
+	}
+	messages[60]["content"] = "SECOND PART"
+	data, err := json.Marshal(map[string]any{"session_id": "s", "messages": messages})
+	must(t, err)
+	path := filepath.Join(t.TempDir(), "session.json")
+	must(t, os.WriteFile(path, data, 0o600))
+	must(t, f.tasks.Create(ctx, &domain.UploadTask{TaskID: "task-1", TenantID: "tenant-1", FileName: "session.json", FilePath: path, FileType: domain.FileTypeSession, Status: domain.TaskPending}))
+
+	broken.Store(true)
+	first := worker()
+	f.stopWhenPending(ctx, first, "task-1")
+	must(t, first.Run(ctx))
+	task, err := f.tasks.GetByID(ctx, "task-1")
+	must(t, err)
+	if task.Status != domain.TaskPending || task.DoneChunks != 1 {
+		t.Fatalf("status %s with %d parts done, want the second part to wait", task.Status, task.DoneChunks)
+	}
+	f.checkError(t, ctx, "task-1", "Imported 1 of 2 parts. The next part failed.")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("the file is gone: %v", err)
+	}
+
+	// Another instance recorded the second part and died before it stored anything.
+	exec(t, ctx, f.db, "UPDATE upload_tasks SET status = 'processing', done_chunks = 2, error_msg = NULL, updated_at = NOW() - INTERVAL 1 HOUR")
+
+	broken.Store(false)
+	second := worker()
+	f.stopWhenEnded(ctx, second, "task-1")
+	must(t, second.Run(ctx))
+	task, err = f.tasks.GetByID(ctx, "task-1")
+	must(t, err)
+	// The second part is not imported again, but the customer learns that it may be missing.
+	if task.Status != domain.TaskDone || task.DoneChunks != 2 || task.ErrorMsg != "Some parts may be incomplete." {
+		t.Fatalf("status %s, %d parts, error %q, want an import that names its doubt", task.Status, task.DoneChunks, task.ErrorMsg)
+	}
+	var memories int
+	must(t, f.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM memories WHERE state = 'active'").Scan(&memories))
+	if memories != 1 {
+		t.Fatalf("%d memories, want the one of the first part", memories)
 	}
 }

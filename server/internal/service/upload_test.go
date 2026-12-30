@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/qiffang/mnemos/server/internal/domain"
 	"github.com/qiffang/mnemos/server/internal/encrypt"
@@ -282,6 +285,21 @@ func TestParseSessionFile(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:     "session_id that just fits its column",
+			data:     `{"session_id":"` + strings.Repeat("é", 100) + `","messages":[{"role":"user","content":"hello"}]}`,
+			wantMsgs: 1,
+		},
+		{
+			name:    "session_id too long for its column",
+			data:    `{"session_id":"` + strings.Repeat("s", 101) + `","messages":[{"role":"user","content":"hello"}]}`,
+			wantErr: true,
+		},
+		{
+			name:    "agent_id too long for its column",
+			data:    `{"agent_id":"` + strings.Repeat("a", 101) + `","messages":[{"role":"user","content":"hello"}]}`,
+			wantErr: true,
+		},
+		{
 			name:     "JSON SessionFile with empty messages",
 			data:     `{"agent_id":"a1","session_id":"s1","messages":[]}`,
 			wantMsgs: 0,
@@ -508,6 +526,7 @@ func TestUploadWorkerRecordMemoryStatsFallsBackToActivity(t *testing.T) {
 type uploadTaskStatusRepo struct {
 	status   domain.TaskStatus
 	errorMsg string
+	progress []int
 }
 
 func (r *uploadTaskStatusRepo) Create(context.Context, *domain.UploadTask) error { return nil }
@@ -520,13 +539,21 @@ func (r *uploadTaskStatusRepo) ListByTenant(context.Context, string) ([]domain.U
 	return nil, nil
 }
 
-func (r *uploadTaskStatusRepo) UpdateStatus(_ context.Context, _ string, status domain.TaskStatus, errorMsg string) error {
+func (r *uploadTaskStatusRepo) UpdateStatus(ctx context.Context, _ string, status domain.TaskStatus, errorMsg string) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	r.status = status
 	r.errorMsg = errorMsg
 	return nil
 }
 
-func (r *uploadTaskStatusRepo) UpdateProgress(context.Context, string, int) error { return nil }
+func (r *uploadTaskStatusRepo) UpdateProgress(ctx context.Context, _ string, done int) error {
+	if ctx.Err() == nil {
+		r.progress = append(r.progress, done)
+	}
+	return ctx.Err()
+}
 
 func (r *uploadTaskStatusRepo) UpdateTotalChunks(context.Context, string, int) error { return nil }
 
@@ -566,7 +593,7 @@ func TestUploadWorkerRetriesWhatCanPassAndKeepsTheFile(t *testing.T) {
 	}{
 		"pool full":                     {&uploadTenantRepo{}, time.Hour, false, 0, 0, domain.TaskPending, unreachable},
 		"tenant lookup fails":           {&uploadTenantRepo{err: errors.New("dial tcp 10.0.0.1: refused")}, time.Hour, false, 4, time.Hour, domain.TaskPending, "The Space could not be looked up."},
-		"tenant is gone":                {&uploadTenantRepo{err: domain.ErrNotFound}, time.Hour, false, 0, 0, domain.TaskFailed, "resolve tenant: not found"},
+		"tenant is gone":                {&uploadTenantRepo{err: domain.ErrNotFound}, time.Hour, false, 0, 0, domain.TaskFailed, "The Space no longer exists."},
 		"file on another instance":      {&uploadTenantRepo{}, time.Hour, true, 4, time.Hour, domain.TaskPending, ""},
 		"short outage, old import":      {&uploadTenantRepo{}, 30 * 24 * time.Hour, false, 3, time.Minute, domain.TaskPending, unreachable},
 		"failing for a day":             {&uploadTenantRepo{}, 25 * time.Hour, false, 50, 24 * time.Hour, domain.TaskFailed, unreachable},
@@ -705,6 +732,138 @@ func TestFailedImportsGetOnlyTheSlotsOthersLeaveFree(t *testing.T) {
 	for _, task := range tasks[2:] {
 		if !strings.HasPrefix(task.TaskID, "failed-") {
 			t.Fatalf("claimed %s, want imports that are due again", task.TaskID)
+		}
+	}
+}
+
+func TestNothingAppliedMeansThePartCanBeImportedAgain(t *testing.T) {
+	added := []MemoryChange{{Type: MemoryChangeAdd, MemoryID: "m"}}
+	for name, tt := range map[string]struct {
+		result IngestResult
+		want   bool
+	}{
+		"extraction failed":     {IngestResult{Status: "failed"}, true},
+		"reconciliation failed": {IngestResult{Status: "partial", Warnings: 1}, true},
+		"nothing to remember":   {IngestResult{Status: "complete"}, false},
+		"complete":              {IngestResult{Status: "complete", Changes: added}, false},
+		"some facts failed":     {IngestResult{Status: "complete", Changes: added, Warnings: 1}, false},
+		"only a delete applied": {IngestResult{Status: "partial", Changes: []MemoryChange{{Type: MemoryChangeDelete, MemoryID: "m"}}, Warnings: 1}, false},
+	} {
+		if got := tt.result.NothingApplied(); got != tt.want {
+			t.Errorf("%s: NothingApplied() = %v, want %v", name, got, tt.want)
+		}
+	}
+}
+
+func TestIncompleteImportStaysMarkedToItsEnd(t *testing.T) {
+	repo := &uploadTaskStatusRepo{}
+	worker := &UploadWorker{tasks: repo}
+	ctx, task := context.Background(), domain.UploadTask{TaskID: "task-a"}
+	if err := worker.markIncomplete(ctx, &task, 0, 3, 1, slog.Default()); err != nil {
+		t.Fatal(err)
+	}
+	if repo.status != domain.TaskProcessing || repo.errorMsg != uploadIncompleteNote {
+		t.Fatalf("status %q with %q", repo.status, repo.errorMsg)
+	}
+	next := func() domain.UploadTask { return domain.UploadTask{TaskID: "task-a", ErrorMsg: repo.errorMsg} }
+	if err := worker.pauseTask(ctx, next(), 1, 3, slog.Default()); err != nil || repo.errorMsg != uploadIncompleteNote {
+		t.Fatalf("after a pause: %q, %v", repo.errorMsg, err)
+	}
+	want := "Imported 1 of 3 parts. The next part failed. " + uploadIncompleteNote
+	if err := worker.retryPart(ctx, next(), 1, 3, errors.New("db down"), slog.Default()); err != nil || repo.errorMsg != want {
+		t.Fatalf("after a failure: %q, %v", repo.errorMsg, err)
+	}
+	if got := incompleteNote(next()); got != uploadIncompleteNote {
+		t.Fatalf("at the end: %q", got)
+	}
+}
+
+func TestInterruptedImportStaysMarkedWhenItCannotStart(t *testing.T) {
+	for name, tt := range map[string]struct {
+		fileType domain.FileType
+		done     int
+		want     string
+	}{
+		"session part in doubt":   {domain.FileTypeSession, 2, uploadIncompleteNote},
+		"nothing was started":     {domain.FileTypeSession, 0, ""},
+		"memory parts are atomic": {domain.FileTypeMemory, 2, ""},
+	} {
+		repo := &uploadTaskStatusRepo{}
+		worker := &UploadWorker{tasks: repo, tenants: &uploadTenantRepo{}}
+		// The file is on another instance.
+		_ = worker.processTask(context.Background(), domain.UploadTask{
+			TaskID: "task-a", FileType: tt.fileType, DoneChunks: tt.done, ErrorMsg: domain.UploadInterruptedNote,
+			FilePath: filepath.Join(t.TempDir(), "missing.json"), CreatedAt: time.Now(),
+		})
+		if repo.status != domain.TaskPending || repo.errorMsg != tt.want {
+			t.Errorf("%s: status %q with %q, want pending with %q", name, repo.status, repo.errorMsg, tt.want)
+		}
+	}
+}
+
+func TestCanceledImportStillRecordsItsState(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	task := domain.UploadTask{TaskID: "task-a"}
+	for name, tt := range map[string]struct {
+		run      func(*UploadWorker) error
+		status   domain.TaskStatus
+		progress int
+	}{
+		"part":  {func(w *UploadWorker) error { return w.retryPart(canceled, task, 1, 3, canceled.Err(), slog.Default()) }, domain.TaskPending, 1},
+		"pause": {func(w *UploadWorker) error { return w.pauseTask(canceled, task, 1, 3, slog.Default()) }, domain.TaskPending, 0},
+		"end":   {func(w *UploadWorker) error { return w.failTask(canceled, task, errors.New("invalid"), slog.Default()) }, domain.TaskFailed, 0},
+	} {
+		repo := &uploadTaskStatusRepo{}
+		_ = tt.run(&UploadWorker{tasks: repo})
+		if repo.status != tt.status {
+			t.Errorf("%s: status = %q, want %q", name, repo.status, tt.status)
+		}
+		if tt.progress > 0 && !slices.Equal(repo.progress, []int{tt.progress}) {
+			t.Errorf("%s: progress = %v, want %d", name, repo.progress, tt.progress)
+		}
+	}
+	ctx, done := uploadStatusContext(canceled)
+	defer done()
+	if deadline, bounded := ctx.Deadline(); !bounded || time.Until(deadline) > 3*time.Second {
+		t.Fatal("a stopping process does not wait that long")
+	}
+}
+
+type storedMemoryRepo struct{ memoryRepoMock }
+
+func (r *storedMemoryRepo) Create(_ context.Context, mem *domain.Memory) error {
+	r.createCalls = append(r.createCalls, mem)
+	if len(r.createCalls) > 1 && mem.ID == r.createCalls[0].ID {
+		return fmt.Errorf("create memory: %w", domain.ErrDuplicateKey)
+	}
+	return nil
+}
+
+func TestRawPartThatIsAlreadyStoredCounts(t *testing.T) {
+	repo := &storedMemoryRepo{}
+	svc := NewIngestService(repo, nil, nil, "", ModeRaw)
+	request := IngestRequest{Messages: makeMessages(1), Mode: ModeRaw, RawMemoryID: uploadMemoryID("task-a", 0)}
+	for attempt := range 2 {
+		result, err := svc.Ingest(context.Background(), "agent", request)
+		if err != nil || result.NothingApplied() {
+			t.Fatalf("attempt %d: %+v, %v", attempt+1, result, err)
+		}
+	}
+	if repo.createCalls[1].ID != request.RawMemoryID || uploadMemoryID("task-a", 1) == request.RawMemoryID || uploadMemoryID("task-b", 0) == request.RawMemoryID {
+		t.Fatal("the ID does not belong to exactly one part of one import")
+	}
+}
+
+func TestInvalidDataIsNotRetried(t *testing.T) {
+	for err, want := range map[error]bool{
+		&mysql.MySQLError{Number: 1406}: true,
+		&mysql.MySQLError{Number: 1213}: false, // deadlock
+		&mysql.MySQLError{Number: 9005}: false, // region unavailable
+		context.DeadlineExceeded:        false,
+	} {
+		if got := isInvalidDataError(fmt.Errorf("bulk insert: %w", err)); got != want {
+			t.Errorf("isInvalidDataError(%v) = %v", err, got)
 		}
 	}
 }

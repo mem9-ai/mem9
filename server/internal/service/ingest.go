@@ -79,6 +79,9 @@ type IngestRequest struct {
 	DisableSessionSave bool                `json:"disableSessionSave,omitempty"`
 	Metadata           json.RawMessage     `json:"metadata,omitempty"`
 	ExternalProvenance *ExternalProvenance `json:"-"`
+	// RawMemoryID, if set, is the ID of the memory that raw mode stores. Ingesting
+	// the same request again then stores it only once.
+	RawMemoryID string `json:"-"`
 }
 
 // IngestMessage represents a single conversation message.
@@ -94,8 +97,14 @@ type IngestResult struct {
 	MemoriesChanged int            `json:"memories_changed"` // count of ADD + UPDATE actions executed
 	InsightIDs      []string       `json:"insight_ids,omitempty"`
 	Changes         []MemoryChange `json:"changes,omitempty"`
-	Warnings        int            `json:"warnings,omitempty"`
+	Warnings        int            `json:"warnings,omitempty"` // steps that failed, each logged with its error
 	Error           string         `json:"error,omitempty"`
+}
+
+// NothingApplied reports that a step failed before any memory changed, so the same
+// input can be ingested again.
+func (r *IngestResult) NothingApplied() bool {
+	return len(r.Changes) == 0 && (r.Status == "failed" || r.Warnings > 0)
 }
 
 const (
@@ -728,9 +737,13 @@ func (s *IngestService) ingestRaw(ctx context.Context, agentName string, req Ing
 		}
 	}
 
+	id := req.RawMemoryID
+	if id == "" {
+		id = uuid.New().String()
+	}
 	now := time.Now()
 	m := &domain.Memory{
-		ID:         uuid.New().String(),
+		ID:         id,
 		Content:    content,
 		MemoryType: domain.TypeInsight,
 		Source:     agentName,
@@ -749,6 +762,9 @@ func (s *IngestService) ingestRaw(ctx context.Context, agentName string, req Ing
 	writeStart := time.Now()
 	err := s.memories.Create(ctx, m)
 	metrics.MemoryWriteDuration.WithLabelValues("create", metricStatus(err)).Observe(time.Since(writeStart).Seconds())
+	if req.RawMemoryID != "" && errors.Is(err, domain.ErrDuplicateKey) {
+		err = nil // An earlier attempt was stored although its answer was lost.
+	}
 	if err != nil {
 		return nil, fmt.Errorf("create raw memory: %w", err)
 	}
@@ -1591,7 +1607,6 @@ Analyze the new facts and determine whether each should be added, updated, or de
 			// Guard: never auto-delete pinned memories.
 			if existingMemories[intID].MemoryType == domain.TypePinned {
 				slog.Warn("skipping DELETE for pinned memory", "id", realID)
-				warnings++
 				continue
 			}
 			if delErr := s.memories.SetState(ctx, realID, domain.StateDeleted); delErr != nil {

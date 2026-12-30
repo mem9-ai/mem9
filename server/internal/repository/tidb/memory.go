@@ -58,7 +58,7 @@ func (r *MemoryRepo) Create(ctx context.Context, m *domain.Memory) error {
 			m.Version, nullString(m.UpdatedBy),
 		)
 		if err != nil {
-			return fmt.Errorf("create memory: %w", err)
+			return createMemoryError(err)
 		}
 		return nil
 	}
@@ -70,9 +70,17 @@ func (r *MemoryRepo) Create(ctx context.Context, m *domain.Memory) error {
 		m.Version, nullString(m.UpdatedBy),
 	)
 	if err != nil {
-		return fmt.Errorf("create memory: %w", err)
+		return createMemoryError(err)
 	}
 	return nil
+}
+
+func createMemoryError(err error) error {
+	var mysqlErr *mysql.MySQLError
+	if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+		return fmt.Errorf("create memory: %w", domain.ErrDuplicateKey)
+	}
+	return fmt.Errorf("create memory: %w", err)
 }
 
 func (r *MemoryRepo) GetByID(ctx context.Context, id string) (*domain.Memory, error) {
@@ -658,7 +666,15 @@ func (r *MemoryRepo) BulkCreate(ctx context.Context, memories []*domain.Memory) 
 			return fmt.Errorf("bulk insert memory %s: %w", m.ID, execErr)
 		}
 	}
-	return tx.Commit()
+	// TiDB can report a duplicate only here, depending on its settings.
+	if err := tx.Commit(); err != nil {
+		var mysqlErr *mysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+			return fmt.Errorf("bulk insert memories: %w", domain.ErrDuplicateKey)
+		}
+		return err
+	}
+	return nil
 }
 
 // VectorSearch performs ANN search using cosine distance.
