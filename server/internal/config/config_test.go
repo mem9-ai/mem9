@@ -1218,3 +1218,19 @@ func TestLoadShutdownLimits(t *testing.T) {
 		})
 	}
 }
+
+func TestImportLimitsAreOnByDefault(t *testing.T) {
+	t.Setenv("MNEMO_DSN", "user:pass@tcp(localhost:4000)/db")
+	cfg, err := Load()
+	if err != nil || cfg.ImportSpaceDailyLimit != 100 || cfg.ImportSessionDailyLimit != 50 {
+		t.Fatalf("limits = %d and %d, %v", cfg.ImportSpaceDailyLimit, cfg.ImportSessionDailyLimit, err)
+	}
+	t.Setenv("MNEMO_IMPORT_SESSION_DAILY_LIMIT", "0")
+	if cfg, err = Load(); err != nil || cfg.ImportSessionDailyLimit != 0 {
+		t.Fatalf("the limit cannot be turned off: %v", err)
+	}
+	t.Setenv("MNEMO_IMPORT_SESSION_DAILY_LIMIT", "-1")
+	if _, err = Load(); err == nil {
+		t.Fatal("a negative limit is accepted")
+	}
+}

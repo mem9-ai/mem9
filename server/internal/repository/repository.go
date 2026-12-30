@@ -92,6 +92,9 @@ type UploadTaskRepo interface {
 	Create(ctx context.Context, task *domain.UploadTask) error
 	GetByID(ctx context.Context, taskID string) (*domain.UploadTask, error)
 	ListByTenant(ctx context.Context, tenantID string) ([]domain.UploadTask, error)
+	// CountLastDay counts the tasks created in the last 24 hours in any state. An
+	// empty tenantID or fileType stands for all.
+	CountLastDay(ctx context.Context, tenantID string, fileType domain.FileType) (int, error)
 	UpdateStatus(ctx context.Context, taskID string, status domain.TaskStatus, errorMsg string) error
 	UpdateProgress(ctx context.Context, taskID string, doneChunks int) error
 	UpdateTotalChunks(ctx context.Context, taskID string, totalChunks int) error

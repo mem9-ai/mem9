@@ -1132,7 +1132,12 @@ const batchDeleteBodyFields: SiteApiFieldCopy[] = [
 ];
 
 const importBodyFields: SiteApiFieldCopy[] = [
-  { name: 'file', description: 'Uploaded file payload.', required: true },
+  {
+    name: 'file',
+    description:
+      'Uploaded file payload, up to 50 MiB. A memory file holds at most 10,000 memories. A session file holds at most 10,000 messages and 1,000,000 characters of conversation, not counting tool output. Split larger files.',
+    required: true,
+  },
   { name: 'file_type', description: 'Use `memory` or `session`.', required: true },
   { name: 'agent_id', description: 'Optional agent id for attribution.' },
   { name: 'session_id', description: 'Required when uploading `session` files.' },
@@ -1950,7 +1955,7 @@ const apiPageByLocale: Record<SiteLocale, SiteApiPageCopy> = {
             path: '/v1alpha2/mem9s/imports',
             summary: 'Create an import task.',
             description:
-              'Upload a file as `memory` or `session`. The handler queues asynchronous processing and returns a task id immediately.',
+              'Upload a file as `memory` or `session`. The handler queues asynchronous processing and returns a task id immediately. The number of imports in 24 hours is limited; `429` means that the limit is reached.',
             headers: hostedMultipartHeaders,
             bodyFields: importBodyFields,
             responseFields: importTaskResponseFields,

@@ -64,6 +64,25 @@ func (r *UploadTaskRepoImpl) ListByTenant(ctx context.Context, tenantID string) 
 	return tasks, nil
 }
 
+// CountLastDay names every status so that the index on (status, created_at) applies.
+func (r *UploadTaskRepoImpl) CountLastDay(ctx context.Context, tenantID string, fileType domain.FileType) (int, error) {
+	query := `SELECT COUNT(*) FROM upload_tasks WHERE status IN ('pending', 'processing', 'done', 'failed') AND created_at > NOW() - INTERVAL 1 DAY`
+	var args []any
+	if tenantID != "" {
+		query += ` AND tenant_id = ?`
+		args = append(args, tenantID)
+	}
+	if fileType != "" {
+		query += ` AND file_type = ?`
+		args = append(args, string(fileType))
+	}
+	var count int
+	if err := r.db.QueryRowContext(ctx, query, args...).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count recent upload tasks: %w", err)
+	}
+	return count, nil
+}
+
 func (r *UploadTaskRepoImpl) UpdateStatus(ctx context.Context, taskID string, status domain.TaskStatus, errorMsg string) error {
 	_, err := r.db.ExecContext(ctx,
 		`UPDATE upload_tasks SET status = ?, error_msg = ?, updated_at = NOW() WHERE task_id = ?`,

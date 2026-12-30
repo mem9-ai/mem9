@@ -12,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/qiffang/mnemos/server/internal/domain"
+	"github.com/qiffang/mnemos/server/internal/logsafe"
 	"github.com/qiffang/mnemos/server/internal/service"
 )
 
@@ -180,9 +181,16 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		FileType:  domain.FileType(fileType),
 		Status:    domain.TaskPending,
 	}
-	if err := s.uploadTasks.Create(r.Context(), task); err != nil {
+	if err := s.uploadChecker.Create(r.Context(), task); err != nil {
 		if removeErr := os.Remove(filePath); removeErr != nil {
 			s.logger.Error("leaked upload file after task create failure", "path", filePath, "err", removeErr)
+		}
+		var limitErr *service.UploadDailyLimitError
+		if errors.As(err, &limitErr) {
+			s.logger.Warn("import refused by a daily limit", "tenant_id", logsafe.TenantID(auth.TenantID), "file_type", fileType, "reason", err.Error())
+			w.Header().Set("Retry-After", "3600")
+			respondError(w, http.StatusTooManyRequests, err.Error())
+			return
 		}
 		s.handleError(r.Context(), w, err)
 		return

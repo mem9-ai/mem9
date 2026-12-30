@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"os"
 	"time"
+	"unicode/utf8"
 
 	"github.com/qiffang/mnemos/server/internal/domain"
+	"github.com/qiffang/mnemos/server/internal/repository"
 )
 
 // A small file can need hundreds of times its size once it is decoded: each {} in it
@@ -26,6 +28,16 @@ const (
 	largeUploadElements = 20_000
 	largeUploadSlots    = 2
 
+	// maxSessionMessages and maxSessionText bound the LLM calls of one session import
+	// and their size.
+	maxSessionMessages = 10_000
+	maxSessionText     = 1_000_000
+
+	// uploadCountWait bounds the wait for other uploads and for the count, and
+	// uploadCreateWait the insert, so that a slow database does not hold requests.
+	uploadCountWait  = 3 * time.Second
+	uploadCreateWait = 10 * time.Second
+
 	// uploadCheckWait is how long a request waits for one of the slots.
 	uploadCheckWait = 10 * time.Second
 )
@@ -33,14 +45,74 @@ const (
 // ErrUploadBusy means that too many large files are in memory. It passes.
 var ErrUploadBusy = errors.New("too many large imports at once")
 
-// UploadChecker checks files before they are queued. It has its own slots, because
-// the imports of the worker hold theirs for minutes.
-type UploadChecker struct {
-	slots chan struct{}
+// UploadDailyLimitError refuses an import. Its text is for the customer.
+type UploadDailyLimitError struct{ message string }
+
+func (e *UploadDailyLimitError) Error() string { return e.message }
+
+// UploadDailyLimits bound the imports of 24 hours. Imports are not metered, and
+// anyone can create Spaces, so only the limit for all Spaces bounds what session
+// imports cost. Zero is no limit.
+type UploadDailyLimits struct {
+	Space    int // imports of one Space
+	Sessions int // session imports of all Spaces
 }
 
-func NewUploadChecker() *UploadChecker {
-	return &UploadChecker{slots: make(chan struct{}, largeUploadSlots)}
+// UploadChecker decides which files are queued. It has its own slots, because the
+// imports of the worker hold theirs for minutes.
+type UploadChecker struct {
+	tasks   repository.UploadTaskRepo
+	usesLLM bool
+	limits  UploadDailyLimits
+	slots   chan struct{}
+	queue   chan struct{} // held from the count to the insert
+}
+
+// NewUploadChecker returns a checker without daily limits. Without an LLM, session
+// imports cost no calls and get no limits of their own.
+func NewUploadChecker(tasks repository.UploadTaskRepo, usesLLM bool) *UploadChecker {
+	return &UploadChecker{
+		tasks:   tasks,
+		usesLLM: usesLLM,
+		slots:   make(chan struct{}, largeUploadSlots),
+		queue:   make(chan struct{}, 1),
+	}
+}
+
+func (c *UploadChecker) SetDailyLimits(limits UploadDailyLimits) { c.limits = limits }
+
+// Create queues a task unless a daily limit is reached. Other instances count at the
+// same time, so each of them can exceed a limit by one.
+func (c *UploadChecker) Create(ctx context.Context, task *domain.UploadTask) error {
+	countCtx, cancel := context.WithTimeout(ctx, uploadCountWait)
+	defer cancel()
+	select {
+	case c.queue <- struct{}{}:
+		defer func() { <-c.queue }()
+	case <-countCtx.Done():
+		return fmt.Errorf("wait to queue an import: %w", countCtx.Err())
+	}
+	if limit := c.limits.Space; limit > 0 {
+		count, err := c.tasks.CountLastDay(countCtx, task.TenantID, "")
+		if err != nil {
+			return err
+		}
+		if count >= limit {
+			return &UploadDailyLimitError{fmt.Sprintf("This Space has reached its limit of %d imports in 24 hours. Try again later.", limit)}
+		}
+	}
+	if limit := c.limits.Sessions; limit > 0 && c.usesLLM && task.FileType == domain.FileTypeSession {
+		count, err := c.tasks.CountLastDay(countCtx, "", domain.FileTypeSession)
+		if err != nil {
+			return err
+		}
+		if count >= limit {
+			return &UploadDailyLimitError{"The server has reached its limit of session imports in 24 hours. Try again later."}
+		}
+	}
+	createCtx, cancelCreate := context.WithTimeout(ctx, uploadCreateWait)
+	defer cancelCreate()
+	return c.tasks.Create(createCtx, task)
 }
 
 // Check returns a validation error for a file over a limit and ErrUploadBusy if it
@@ -54,12 +126,35 @@ func (c *UploadChecker) Check(ctx context.Context, path string, fileType domain.
 		return err
 	}
 	defer release()
-	if fileType != domain.FileTypeMemory {
-		return nil
+	if fileType == domain.FileTypeSession {
+		if !c.usesLLM {
+			return nil
+		}
+		file, err := parseSessionFile(data)
+		if err != nil {
+			return nil
+		}
+		return checkSession(file.Messages)
 	}
 	file, err := parseMemoryFile(data, "")
 	if err == nil && len(file.Memories) > maxUploadMemories {
 		return &domain.ValidationError{Field: "file", Message: fmt.Sprintf("has %d memories, the limit is %d; split it into smaller files", len(file.Memories), maxUploadMemories)}
+	}
+	return nil
+}
+
+// checkSession counts only text that reaches the LLM. Most of an agent transcript is
+// tool output, which does not.
+func checkSession(messages []IngestMessage) error {
+	if len(messages) > maxSessionMessages {
+		return &domain.ValidationError{Field: "file", Message: fmt.Sprintf("has %d messages, the limit is %d; split it into smaller files", len(messages), maxSessionMessages)}
+	}
+	text := 0
+	for _, message := range blankToolMessages(stripInjectedContext(messages)) {
+		text += utf8.RuneCountInString(message.Content)
+	}
+	if text > maxSessionText {
+		return &domain.ValidationError{Field: "file", Message: fmt.Sprintf("has %d characters of conversation, the limit is %d, not counting tool output; split it into smaller files", text, maxSessionText)}
 	}
 	return nil
 }

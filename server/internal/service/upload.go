@@ -666,7 +666,11 @@ func (w *UploadWorker) retryPart(ctx context.Context, task domain.UploadTask, pa
 		return fmt.Errorf("take back import progress: %w", errors.Join(progressErr, err))
 	}
 	task.DoneChunks = part
-	return w.retryWithin(statusCtx, task, uploadPartRetryMax, fmt.Sprintf("Imported %d of %d parts. The next part failed.", part, total), err, logger)
+	policy := uploadPartRetry
+	if task.FileType == domain.FileTypeSession {
+		policy = uploadSessionPartRetry
+	}
+	return w.retryWithin(statusCtx, task, policy, fmt.Sprintf("Imported %d of %d parts. The next part failed.", part, total), err, logger)
 }
 
 // uploadMemoryID gives a memory of an import the same ID in every attempt.
@@ -698,17 +702,17 @@ func isInvalidDataError(err error) bool {
 // message is shown to the customer; err may name internal hosts and goes to the log
 // only.
 func (w *UploadWorker) retryTask(ctx context.Context, task domain.UploadTask, message string, err error, logger *slog.Logger) error {
-	return w.retryWithin(ctx, task, uploadRetryMax, message, err, logger)
+	return w.retryWithin(ctx, task, uploadTaskRetry, message, err, logger)
 }
 
-func (w *UploadWorker) retryWithin(ctx context.Context, task domain.UploadTask, maxDelay time.Duration, message string, err error, logger *slog.Logger) error {
+func (w *UploadWorker) retryWithin(ctx context.Context, task domain.UploadTask, policy uploadRetryPolicy, message string, err error, logger *slog.Logger) error {
 	now := time.Now()
-	attempts, since := w.retries.failed(task.TaskID, task.DoneChunks, now, maxDelay)
+	attempts, since := w.retries.failed(task.TaskID, task.DoneChunks, now, policy)
 	limit := uploadRetryLimit
 	if errors.Is(err, os.ErrNotExist) {
 		limit = uploadMissingLimit
 	}
-	if now.Sub(since) >= limit || attempts >= uploadAgeMinAttempts && now.Sub(task.CreatedAt) >= uploadAgeLimit {
+	if policy.attempts > 0 && attempts >= policy.attempts || now.Sub(since) >= limit || attempts >= uploadAgeMinAttempts && now.Sub(task.CreatedAt) >= uploadAgeLimit {
 		logger.Error("upload task gave up", "task_id", task.TaskID, "attempts", attempts, "failing_since", since)
 		return w.failWithMessage(ctx, task, message, err, logger)
 	}

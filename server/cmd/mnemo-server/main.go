@@ -338,6 +338,7 @@ func main() {
 		WithSpaceChainService(spaceChainSvc, cfg.ChainRecallStopScore).
 		WithSpaceRevokeSecret(cfg.SpaceRevokeSecret).
 		WithSpaceChainCreateGate(cfg.SpaceChainCreateSecretRequired, cfg.SpaceChainCreateSecret).
+		WithImportLimits(service.UploadDailyLimits{Space: cfg.ImportSpaceDailyLimit, Sessions: cfg.ImportSessionDailyLimit}).
 		WithMetering(meteringWriter).
 		WithRuntimeUsage(runtimeUsageManager).
 		WithWebhookService(webhookSvc).

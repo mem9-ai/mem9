@@ -7,10 +7,6 @@ import (
 
 const (
 	uploadRetryBase = 30 * time.Second
-	uploadRetryMax  = 5 * time.Minute
-	// uploadPartRetryMax is longer, because an attempt of a session part can cost LLM
-	// calls.
-	uploadPartRetryMax = time.Hour
 	// uploadRetryLimit is how long an import may fail on this instance without any
 	// progress before it ends.
 	uploadRetryLimit = 24 * time.Hour
@@ -29,6 +25,21 @@ const (
 	// expected number of failing imports. Beyond it, failing imports can take slots
 	// before new ones again.
 	maxUploadsExcluded = 10_000
+)
+
+// uploadRetryPolicy says how long an import waits after a failure. The wait doubles
+// each time from first up to max.
+type uploadRetryPolicy struct {
+	first, max time.Duration
+	attempts   int // without progress on this instance; 0 is no limit
+}
+
+var (
+	uploadTaskRetry = uploadRetryPolicy{first: uploadRetryBase, max: 5 * time.Minute}
+	uploadPartRetry = uploadRetryPolicy{first: uploadRetryBase, max: time.Hour}
+	// Each attempt of a session part can cost LLM calls, so there are only a few.
+	// They still outlast a provider outage of two hours.
+	uploadSessionPartRetry = uploadRetryPolicy{first: 10 * time.Minute, max: time.Hour, attempts: 5}
 )
 
 // uploadRetries remembers which imports failed on this instance and when they may
@@ -50,8 +61,8 @@ type uploadRetry struct {
 
 // failed records a failed attempt of an import with done recorded parts, and
 // reports how often and since when it has failed without progress. Another instance
-// may be the one that makes progress. The wait doubles each time up to maxDelay.
-func (q *uploadRetries) failed(taskID string, done int, now time.Time, maxDelay time.Duration) (attempts int, since time.Time) {
+// may be the one that makes progress.
+func (q *uploadRetries) failed(taskID string, done int, now time.Time, policy uploadRetryPolicy) (attempts int, since time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	retry := q.tasks[taskID]
@@ -59,7 +70,7 @@ func (q *uploadRetries) failed(taskID string, done int, now time.Time, maxDelay 
 		retry = uploadRetry{since: now, done: done}
 	}
 	retry.attempts++
-	retry.until = now.Add(min(uploadRetryBase<<min(retry.attempts-1, 10), maxDelay))
+	retry.until = now.Add(min(policy.first<<min(retry.attempts-1, 10), policy.max))
 	q.set(taskID, retry)
 	return retry.attempts, retry.since
 }

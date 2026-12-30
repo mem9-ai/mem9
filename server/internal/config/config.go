@@ -91,6 +91,11 @@ type Config struct {
 	// Defaults to 5.
 	WorkerConcurrency int
 
+	// ImportSpaceDailyLimit bounds the imports of one Space in 24 hours, and
+	// ImportSessionDailyLimit the session imports of all Spaces. Zero is no limit.
+	ImportSpaceDailyLimit   int
+	ImportSessionDailyLimit int
+
 	// Metering writes compressed usage batches to a destination URL.
 	MeteringEnabled       bool
 	MeteringURL           string
@@ -294,6 +299,8 @@ func Load() (*Config, error) {
 		ShutdownDelay:                    shutdownDelay,
 		UploadDir:                        envOr("MNEMO_UPLOAD_DIR", "./uploads"),
 		FTSEnabled:                       envBool("MNEMO_FTS_ENABLED", false),
+		ImportSpaceDailyLimit:            envInt("MNEMO_IMPORT_SPACE_DAILY_LIMIT", 100),
+		ImportSessionDailyLimit:          envInt("MNEMO_IMPORT_SESSION_DAILY_LIMIT", 50),
 		WorkerConcurrency:                envInt("MNEMO_WORKER_CONCURRENCY", 5),
 		MeteringEnabled:                  meteringEnabled,
 		MeteringURL:                      meteringURL,
@@ -370,6 +377,9 @@ func Load() (*Config, error) {
 	}
 	if cfg.ProvisionRateBurst <= 0 {
 		return nil, fmt.Errorf("MNEMO_PROVISION_RATE_BURST must be positive")
+	}
+	if cfg.ImportSpaceDailyLimit < 0 || cfg.ImportSessionDailyLimit < 0 {
+		return nil, fmt.Errorf("MNEMO_IMPORT_SPACE_DAILY_LIMIT and MNEMO_IMPORT_SESSION_DAILY_LIMIT must not be negative; 0 is no limit")
 	}
 	if cfg.AutoSpendLimitIncrement <= 0 {
 		return nil, fmt.Errorf("MNEMO_AUTO_SPEND_LIMIT_INCREMENT must be positive")
