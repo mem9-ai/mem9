@@ -28,7 +28,9 @@ type Config struct {
 	// signal, while load balancers still send some.
 	ShutdownTimeout time.Duration
 	ShutdownDelay   time.Duration
-	Env             string
+	// Env is production unless MNEMO_ENV or APP_ENV says otherwise. Use
+	// IsDevelopment to decide whether a check may be relaxed.
+	Env string
 
 	ProvisionRatePerMinute float64
 	ProvisionRateBurst     int
@@ -251,7 +253,7 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("MNEMO_SHUTDOWN_DELAY must not be negative, and MNEMO_SHUTDOWN_TIMEOUT must be at least 10s longer")
 	}
 
-	env := strings.ToLower(strings.TrimSpace(envOr("MNEMO_ENV", envOr("APP_ENV", "development"))))
+	env := strings.ToLower(strings.TrimSpace(envOr("MNEMO_ENV", envOr("APP_ENV", "production"))))
 	cfg := &Config{
 		Port:                             envOr("MNEMO_PORT", "8080"),
 		DSN:                              dsn,
@@ -324,7 +326,7 @@ func Load() (*Config, error) {
 		AutoSpendLimitMax:                envInt("MNEMO_AUTO_SPEND_LIMIT_MAX", 10000),
 		AutoSpendLimitCooldown:           envDuration("MNEMO_AUTO_SPEND_LIMIT_COOLDOWN", 1*time.Hour),
 		UTMEnabled:                       envBool("MNEMO_UTM_ENABLED", false),
-		CORSAllowedOrigins:               parseCSV(envOr("MNEMO_CORS_ALLOWED_ORIGINS", defaultCORSAllowedOrigins(env))),
+		CORSAllowedOrigins:               parseCSV(envOr("MNEMO_CORS_ALLOWED_ORIGINS", defaultCORSAllowedOrigins(isDevelopment(env)))),
 		SpaceRevokeSecret:                strings.TrimSpace(os.Getenv("MNEMO_SPACE_REVOKE_SECRET")),
 		SpaceChainCreateSecretRequired:   spaceChainCreateSecretRequired,
 		SpaceChainCreateSecret:           strings.TrimSpace(os.Getenv("MNEMO_SPACE_CHAIN_CREATE_SECRET")),
@@ -444,13 +446,44 @@ func (c *Config) CheckSecretStorage() error {
 		"do not change MNEMO_ENCRYPT_TYPE on a deployment that already has tenants")
 }
 
-func defaultCORSAllowedOrigins(env string) string {
-	switch env {
-	case "prod", "production":
-		return "https://mem9.ai"
-	default:
+// IsDevelopment reports whether checks may be relaxed for local development.
+// Every other environment name, including an unknown one, is treated as production.
+func (c *Config) IsDevelopment() bool {
+	return isDevelopment(c.Env)
+}
+
+func isDevelopment(env string) bool {
+	return env == "development" || env == "dev"
+}
+
+// SecurityWarnings describes the settings that leave a security control off, for
+// the start-up log. It never includes a secret.
+func (c *Config) SecurityWarnings() []string {
+	var warnings []string
+	switch {
+	case c.IsDevelopment():
+		warnings = append(warnings, "MNEMO_ENV is development: webhooks may target this machine over plain HTTP, and the default CORS origins include localhost; do not use it for a deployment")
+	case c.Env != "production" && c.Env != "prod":
+		warnings = append(warnings, "MNEMO_ENV or APP_ENV is not a known environment name; the production rules apply")
+	}
+	if !c.SpaceChainCreateSecretRequired {
+		if c.SpaceChainCreateSecret != "" {
+			warnings = append(warnings, "MNEMO_SPACE_CHAIN_CREATE_SECRET is set but not enforced: anyone who can reach this server can create a Space Chain; set MNEMO_SPACE_CHAIN_CREATE_SECRET_REQUIRED=true")
+		} else {
+			warnings = append(warnings, "anyone who can reach this server can create a Space Chain; set MNEMO_SPACE_CHAIN_CREATE_SECRET and MNEMO_SPACE_CHAIN_CREATE_SECRET_REQUIRED=true to require a secret")
+		}
+	}
+	if c.SpaceCredentialWrites != credentials.WriteIndependent {
+		warnings = append(warnings, "the API key of a new Space is also its tenant ID, which the database and Space webhooks contain in plain text; see \"Space credentials\" in README.md before setting MNEMO_SPACE_CREDENTIAL_WRITES=independent")
+	}
+	return warnings
+}
+
+func defaultCORSAllowedOrigins(development bool) string {
+	if development {
 		return "https://mem9.ai,http://localhost:4321,http://127.0.0.1:4321"
 	}
+	return "https://mem9.ai"
 }
 
 func parseCSV(value string) []string {

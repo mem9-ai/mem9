@@ -234,6 +234,12 @@ For local development with automatic rebuild and restart on server source change
 MNEMO_DSN="user:pass@tcp(host:4000)/mnemos?parseTime=true" make dev
 ```
 
+The server uses the production rules by default. For local work without `make dev`, for example to receive webhooks on `http://localhost`, set `MNEMO_ENV=development`. Never set it for a deployment.
+
+At start-up the server logs a `security setting` warning for each security control that is off. Before you expose a deployment, turn on the [create gate](#space-chain-create-gate), and for a new database set [`MNEMO_SPACE_CREDENTIAL_WRITES=independent`](#space-credentials).
+
+**Upgrading a deployment that never set `MNEMO_ENV`:** earlier versions defaulted to `development`. Webhooks that point to `http://localhost` now fail with `https is required`, and `http://localhost:4321` is no longer an allowed CORS origin. Set `MNEMO_ENV=development` on a local machine, or `MNEMO_CORS_ALLOWED_ORIGINS` to allow specific origins.
+
 For PostgreSQL or db9 deployments, export `MNEMO_DB_BACKEND=postgres` or `MNEMO_DB_BACKEND=db9` before launching the server.
 
 ### Docker
@@ -267,8 +273,8 @@ Minimal runtime config is `MNEMO_DSN`, `MNEMO_SPACE_CREDENTIAL_KEYRING_FILE` and
 | `MNEMO_UPLOAD_DIR` | No | `./uploads` | Directory for uploaded files until they are imported. It must survive restarts, or waiting imports lose their files. With several instances, share it between them; otherwise only the instance that received a file can import it |
 | `MNEMO_WORKER_CONCURRENCY` | No | `5` | Parallelism for async upload ingest workers |
 | `MNEMO_UTM_ENABLED` | No | `false` | Enable UTM campaign tracking. When enabled, `utm_*` query params on provisioning requests are stored in the control-plane DB. Requires the `tenant_utm` table to exist |
-| `MNEMO_ENV` | No | `development` | Deployment environment. Controls the default CORS origin set (`https://mem9.ai` in production; `https://mem9.ai,http://localhost:4321,http://127.0.0.1:4321` in development). Also settable via `APP_ENV` |
-| `MNEMO_CORS_ALLOWED_ORIGINS` | No | `https://mem9.ai` in production; `https://mem9.ai,http://localhost:4321,http://127.0.0.1:4321` in development | Comma-separated allowed CORS origins. Overrides the `MNEMO_ENV`-based defaults |
+| `MNEMO_ENV` | No | `production` | Deployment environment. Only `development` (or `dev`) relaxes checks: Space and Space Chain webhooks may then target `localhost`, `127.0.0.1` or `::1` over plain HTTP, and the default CORS origins include the local site. Every other value uses the production rules. `make dev` sets `development`. Also settable via `APP_ENV` |
+| `MNEMO_CORS_ALLOWED_ORIGINS` | No | `https://mem9.ai`; in development also `http://localhost:4321` and `http://127.0.0.1:4321` | Comma-separated allowed CORS origins. Overrides the `MNEMO_ENV`-based defaults |
 
 API keys must be at most 128 bytes and contain only printable ASCII characters
 without internal whitespace. The limiter stores key fingerprints in a shared map
@@ -413,6 +419,10 @@ Metering location is configured as a single destination URL. Supported schemes a
 | `legacy` (default) | Existing provisioning behavior | Existing subject format for legacy Spaces |
 | `references` | Existing provisioning behavior | Space credential ID or Chain binding ID |
 | `independent` | Separate random client key and internal tenant ID | Same references |
+
+**New deployment:** if the control-plane database is empty and every instance runs a version that supports these modes, start with `independent`. In the other modes the API key of a new Space is also its tenant ID, so anyone who can read the control-plane database or receives a Space webhook has a working key.
+
+**Existing deployment:** the default stays `legacy`, because the modes must be enabled in this order:
 
 1. Deploy this version in `legacy` to **all** API servers and outbox workers sharing the database. Older workers mark unknown subject versions as failed. Older servers also accept internal tenant IDs as keys.
 2. Set `references`. Verify commit, release and metering retries against the original operation ID and billing subject with `inspect-outbox`. Keep matching keyring versions on every replica. A legacy Space missing a mapping gets one on its first outbox write. Authentication stays read-only.
