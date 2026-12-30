@@ -4,6 +4,7 @@ import { useNavigate } from "@tanstack/react-router";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { getSourceMemoriesQueryKey } from "@/api/source-memories";
+import { refusalReason } from "@/api/http-error";
 import { patchSyncState } from "@/api/local-cache";
 import { SpacePageLayout } from "@/components/space/space-page-layout";
 import { useSpaceDataModel } from "@/components/space/use-space-data-model";
@@ -159,9 +160,9 @@ export function SpacePage() {
     try {
       await dataModel.importMutation.mutateAsync(file);
       toast.success(t("import.success"));
-    } catch {
-      toast.error(t("error.api"));
-      throw new Error("import failed");
+    } catch (err) {
+      toast.error(refusalReason(err) ?? t("error.api"));
+      throw err;
     }
   };
 

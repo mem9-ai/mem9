@@ -858,6 +858,7 @@ func TestRawPartThatIsAlreadyStoredCounts(t *testing.T) {
 func TestInvalidDataIsNotRetried(t *testing.T) {
 	for err, want := range map[error]bool{
 		&mysql.MySQLError{Number: 1406}: true,
+		&mysql.MySQLError{Number: 8025}: true,  // over the TiDB entry size
 		&mysql.MySQLError{Number: 1213}: false, // deadlock
 		&mysql.MySQLError{Number: 9005}: false, // region unavailable
 		context.DeadlineExceeded:        false,

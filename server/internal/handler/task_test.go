@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/qiffang/mnemos/server/internal/domain"
@@ -62,5 +63,49 @@ func TestCreateTaskStoresTheFileUnderItsTaskID(t *testing.T) {
 		if got, err := os.ReadFile(task.FilePath); err != nil || string(got) != content {
 			t.Fatalf("stored file = %q, %v", got, err)
 		}
+	}
+}
+
+// The middleware hands createTask a copy of the request, so net/http cannot remove
+// the temporary files of the form.
+func TestCreateTaskLeavesNothingBehindWhenItRefusesAFile(t *testing.T) {
+	temp := t.TempDir()
+	t.Setenv("TMPDIR", temp)
+	repo, dir := &captureUploadTasks{}, t.TempDir()
+	srv := NewServer(nil, repo, dir, nil, nil, "", false, service.ModeSmart, "", slog.Default())
+	upload := func(content string) *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		form := multipart.NewWriter(&body)
+		file, err := form.CreateFormFile("file", "a.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = file.Write([]byte(content))
+		_ = form.WriteField("file_type", "memory")
+		_ = form.Close()
+		req := httptest.NewRequest(http.MethodPost, "/imports", &body)
+		req.Header.Set("Content-Type", form.FormDataContentType())
+		rr := httptest.NewRecorder()
+		srv.createTask(rr, req.WithContext(middleware.WithAuthContext(req.Context(), &domain.AuthInfo{TenantID: "tenant-a"})))
+		return rr
+	}
+
+	rr := upload(`{"memories":[` + strings.Repeat("{},", 600_000) + `{}]}`)
+	if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "JSON values") || len(repo.tasks) != 0 {
+		t.Fatalf("status = %d: %s, %d tasks", rr.Code, rr.Body, len(repo.tasks))
+	}
+	if files, _ := filepath.Glob(filepath.Join(dir, "tenant-a", "*.json")); len(files) != 0 {
+		t.Fatalf("refused file kept: %v", files)
+	}
+
+	content := strings.Repeat("a", 3<<20)
+	if rr := upload(content); rr.Code != http.StatusAccepted {
+		t.Fatalf("status = %d: %s", rr.Code, rr.Body)
+	}
+	if got, err := os.ReadFile(repo.tasks[0].FilePath); err != nil || string(got) != content {
+		t.Fatalf("stored %d bytes, %v", len(got), err)
+	}
+	if left, _ := os.ReadDir(temp); len(left) != 0 {
+		t.Fatalf("temporary files left: %v", left)
 	}
 }

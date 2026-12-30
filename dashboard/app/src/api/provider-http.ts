@@ -13,6 +13,7 @@ import type {
   SpaceInfo,
   TopicSummary,
 } from "@/types/memory";
+import { HttpError } from "./http-error";
 import type { TimeRangeParams } from "@/types/time-range";
 import type { ImportTask, ImportTaskList } from "@/types/import";
 import {
@@ -178,7 +179,10 @@ async function requestRaw(
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(body.error || `API error ${res.status}`);
+    throw new HttpError(
+      body.error || `API error ${res.status}`,
+      res.status,
+    );
   }
   return res;
 }

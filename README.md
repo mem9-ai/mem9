@@ -162,7 +162,7 @@ Space Chains let you compose ordered multi-space recall and routing pipelines. E
 |--------|------|-------------|
 | `POST` | `/v1alpha2/mem9s/memories/batch-delete` | Bulk soft-delete memories (max 1000). Accepts `{"ids": ["..."]}`. Requires `X-API-Key` |
 | `GET` | `/v1alpha2/mem9s/session-messages` | List persisted session messages. Requires `X-API-Key`. Query: `session_id`, `limit_per_session` |
-| `POST` | `/v1alpha2/mem9s/imports` | Upload a JSON file for async ingest (multipart, 50MB max). `file_type`: `memory` or `session`. Requires `X-API-Key` |
+| `POST` | `/v1alpha2/mem9s/imports` | Upload a JSON file for async ingest (multipart, 50MB max). `file_type`: `memory` or `session`. A memory file holds at most 10,000 memories, and one JSON document (the file, or one line of a JSONL file) at most 500,000 values. Requires `X-API-Key` |
 | `GET` | `/v1alpha2/mem9s/imports` | List upload tasks with aggregate status. Requires `X-API-Key` |
 | `GET` | `/v1alpha2/mem9s/imports/{id}` | Get single upload task detail. Requires `X-API-Key` |
 | `GET` | `/v1alpha2/status` | Validate the `X-API-Key` header. Returns key status (`active`/`inactive`) without resolving a tenant |
@@ -270,7 +270,7 @@ Minimal runtime config is `MNEMO_DSN`, `MNEMO_SPACE_CREDENTIAL_KEYRING_FILE` and
 | `MNEMO_RATE_BURST` | No | `200` | Burst size |
 | `MNEMO_PROVISION_RATE_PER_MINUTE` | No | `3` | Tenant creation requests/minute per source IP, independently per server process; positive and finite |
 | `MNEMO_PROVISION_RATE_BURST` | No | `2` | Tenant creation burst size; positive |
-| `MNEMO_UPLOAD_DIR` | No | `./uploads` | Directory for uploaded files until they are imported. It must survive restarts, or waiting imports lose their files. With several instances, share it between them; otherwise only the instance that received a file can import it |
+| `MNEMO_UPLOAD_DIR` | No | `./uploads` | Directory for uploaded files until they are imported. It must survive restarts, or waiting imports lose their files. With several instances, share it between them; otherwise only the instance that received a file can import it. Uploads over 1 MiB also need space in the directory for temporary files (`TMPDIR`, by default `/tmp`) while they are received |
 | `MNEMO_WORKER_CONCURRENCY` | No | `5` | Parallelism for async upload ingest workers |
 | `MNEMO_UTM_ENABLED` | No | `false` | Enable UTM campaign tracking. When enabled, `utm_*` query params on provisioning requests are stored in the control-plane DB. Requires the `tenant_utm` table to exist |
 | `MNEMO_ENV` | No | `production` | Deployment environment. Only `development` (or `dev`) relaxes checks: Space and Space Chain webhooks may then target `localhost`, `127.0.0.1` or `::1` over plain HTTP, and the default CORS origins include the local site. Every other value uses the production rules. `make dev` sets `development`. Also settable via `APP_ENV` |

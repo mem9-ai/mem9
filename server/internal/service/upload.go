@@ -138,6 +138,7 @@ type UploadWorker struct {
 	stop         chan struct{}
 	stopOnce     sync.Once
 	retries      uploadRetries
+	large        chan struct{} // holds one entry per large file in memory
 }
 
 // NewUploadWorker creates a new UploadWorker.
@@ -182,6 +183,7 @@ func NewUploadWorker(
 		activity:     activity,
 		ingestOpts:   append([]IngestOption(nil), ingestOptions...),
 		stop:         make(chan struct{}),
+		large:        make(chan struct{}, largeUploadSlots),
 	}
 }
 
@@ -309,14 +311,22 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 	turnEnds := time.Now().Add(uploadTurn)
 
 	// Look for the file first: without it there is no reason to open the database.
-	data, err := os.ReadFile(task.FilePath)
-	if os.IsNotExist(err) {
+	data, release, err := readUpload(task.FilePath, task.FileType, w.large, nil)
+	switch {
+	case errors.Is(err, ErrUploadBusy):
+		return w.deferLarge(ctx, task, logger)
+	case errors.Is(err, domain.ErrValidation):
+		// Decoding it could take all memory. Uploads are checked, but this one is
+		// older than the check or comes from an instance without it.
+		return w.failWithMessage(ctx, task, "The file has too many JSON values. Split it into smaller files.", err, logger)
+	case os.IsNotExist(err):
 		// Another instance may have it.
 		return w.retryTask(ctx, task, "The uploaded file is no longer available. Upload it again.", err, logger)
 	}
 	if err != nil {
 		return w.retryTask(ctx, task, "The uploaded file could not be read.", err, logger)
 	}
+	defer release()
 
 	tenantInfo, err := w.tenants.GetByID(taskCtx, task.TenantID)
 	if errors.Is(err, domain.ErrNotFound) {
@@ -593,6 +603,19 @@ func (w *UploadWorker) pauseTask(ctx context.Context, task domain.UploadTask, do
 	return nil
 }
 
+// deferLarge puts a large import back into the queue because enough of them run
+// here. It must not wait in its slot, or large imports could hold up all others.
+func (w *UploadWorker) deferLarge(ctx context.Context, task domain.UploadTask, logger *slog.Logger) error {
+	w.retries.postpone(task.TaskID, time.Now())
+	ctx, cancel := uploadStatusContext(ctx)
+	defer cancel()
+	if err := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskPending, task.ErrorMsg); err != nil {
+		return fmt.Errorf("requeue large import: %w", err)
+	}
+	logger.Info("large upload task waits for others", "task_id", task.TaskID)
+	return nil
+}
+
 // uploadStatusContext lets an import record its state although its work was
 // canceled. A stopping process waits about three seconds for that.
 func uploadStatusContext(ctx context.Context) (context.Context, context.CancelFunc) {
@@ -657,7 +680,7 @@ func isInvalidDataError(err error) bool {
 	var mysqlErr *mysql.MySQLError
 	if errors.As(err, &mysqlErr) {
 		switch mysqlErr.Number {
-		case 1048, 1264, 1292, 1366, 1406, 3140: // null, range, value, character set, length, JSON
+		case 1048, 1264, 1292, 1366, 1406, 3140, 8025: // null, range, value, character set, length, JSON, TiDB entry size
 			return true
 		}
 		return false

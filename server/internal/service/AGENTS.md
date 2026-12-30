@@ -24,6 +24,7 @@ cd server && go test -race -count=1 -run TestFunctionName ./internal/service/
 | Source-turn search | `search_source_turns.go` |
 | Tenant service | `tenant.go` |
 | Upload service | `upload.go` |
+| Upload size and memory limits | `upload_limits.go` |
 
 ## Local conventions
 

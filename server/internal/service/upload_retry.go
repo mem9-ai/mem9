@@ -45,6 +45,7 @@ type uploadRetry struct {
 	since    time.Time // first failure without progress since
 	done     int       // recorded parts at that time
 	until    time.Time
+	last     bool // others go first even when it is due
 }
 
 // failed records a failed attempt of an import with done recorded parts, and
@@ -68,6 +69,16 @@ func (q *uploadRetries) yield(taskID string, now time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.set(taskID, uploadRetry{until: now.Add(uploadRetryBase)})
+}
+
+// postpone makes an import that must wait for memory go after all others, so that
+// many of them cannot take every slot again and again. It keeps earlier failures.
+func (q *uploadRetries) postpone(taskID string, now time.Time) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	retry := q.tasks[taskID]
+	retry.until, retry.last = now.Add(uploadRetryBase), true
+	q.set(taskID, retry)
 }
 
 func (q *uploadRetries) set(taskID string, retry uploadRetry) {
@@ -110,7 +121,7 @@ func (q *uploadRetries) excluded(now time.Time) (waiting, all []string) {
 		waiting, all = append(waiting, id), append(all, id)
 	}
 	for id, retry := range q.tasks {
-		paused := retry.attempts == 0 && !now.Before(retry.until)
+		paused := retry.attempts == 0 && !retry.last && !now.Before(retry.until)
 		if paused || now.After(retry.until.Add(uploadRetryMemory)) {
 			delete(q.tasks, id)
 			continue

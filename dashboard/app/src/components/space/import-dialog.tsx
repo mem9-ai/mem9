@@ -9,6 +9,7 @@ import {
   DialogTitle,
   DialogDescription,
 } from "@/components/ui/dialog";
+import { refusalReason } from "@/api/http-error";
 
 const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50MB
 
@@ -59,8 +60,8 @@ export function ImportDialog({
       setError(null);
       if (inputRef.current) inputRef.current.value = "";
       onOpenChange(false);
-    } catch {
-      setError(t("import.error_upload"));
+    } catch (err) {
+      setError(refusalReason(err) ?? t("import.error_upload"));
     }
   }
 
