@@ -7,7 +7,7 @@ Thanks for your interest in contributing!
 ### Server (Go)
 
 ```bash
-# Prerequisites: Go 1.22+, a MySQL-compatible database (TiDB or MySQL 8.0+)
+# Prerequisites: Go 1.21+ (it downloads the version in go.mod), a MySQL-compatible database (TiDB or MySQL 8.0+)
 
 # Clone and build
 git clone https://github.com/mem9-ai/mem9.git
