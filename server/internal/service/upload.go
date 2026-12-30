@@ -233,7 +233,7 @@ func (w *UploadWorker) Run(ctx context.Context) error {
 			if free == 0 {
 				continue
 			}
-			tasks, err := w.tasks.FetchPending(ctx, free, w.retries.waiting(time.Now()))
+			tasks, err := w.claim(ctx, free)
 			if err != nil {
 				logger.Error("fetch pending upload tasks failed", "err", err)
 				continue
@@ -257,6 +257,21 @@ func (w *UploadWorker) Run(ctx context.Context) error {
 			}
 		}
 	}
+}
+
+// claim takes up to limit imports. Imports that failed here before get only the
+// slots that others leave free, however many there are.
+func (w *UploadWorker) claim(ctx context.Context, limit int) ([]domain.UploadTask, error) {
+	waiting, all := w.retries.excluded(time.Now())
+	tasks, err := w.tasks.FetchPending(ctx, limit, all)
+	if err != nil || len(tasks) == limit || len(all) == len(waiting) {
+		return tasks, err
+	}
+	again, err := w.tasks.FetchPending(ctx, limit-len(tasks), waiting)
+	if err != nil && len(tasks) > 0 {
+		return tasks, nil // Run what is claimed; the next poll reports the error.
+	}
+	return append(tasks, again...), err
 }
 
 func (w *UploadWorker) resetStale(ctx context.Context, logger *slog.Logger) {
@@ -355,7 +370,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 		// Handle empty file: mark done immediately
 		if len(chunks) == 0 {
 			if err := w.tasks.UpdateTotalChunks(taskCtx, task.TaskID, 0); err != nil {
-				return w.failTask(ctx, task, fmt.Errorf("update total chunks: %w", err), logger)
+				return w.retryTask(ctx, task, "The import could not be started.", err, logger)
 			}
 			// Empty file: skip to done
 			break
@@ -363,7 +378,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 
 		// Set total_chunks after parsing so progress reporting works correctly.
 		if err := w.tasks.UpdateTotalChunks(taskCtx, task.TaskID, len(chunks)); err != nil {
-			return w.failTask(ctx, task, fmt.Errorf("update total chunks: %w", err), logger)
+			return w.retryTask(ctx, task, "The import could not be started.", err, logger)
 		}
 
 		// Process chunks with checkpoint-before-work pattern to prevent duplicates on crash.
@@ -412,7 +427,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 		// Handle empty file: mark done immediately
 		if len(file.Memories) == 0 {
 			if err := w.tasks.UpdateTotalChunks(taskCtx, task.TaskID, 0); err != nil {
-				return w.failTask(ctx, task, fmt.Errorf("update total chunks: %w", err), logger)
+				return w.retryTask(ctx, task, "The import could not be started.", err, logger)
 			}
 			// Empty file: skip to done
 			break
@@ -421,7 +436,7 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 		// Set total_chunks after parsing so progress reporting works correctly.
 		totalBatches := (len(file.Memories) + uploadMemoryBatchSize - 1) / uploadMemoryBatchSize
 		if err := w.tasks.UpdateTotalChunks(taskCtx, task.TaskID, totalBatches); err != nil {
-			return w.failTask(ctx, task, fmt.Errorf("update total chunks: %w", err), logger)
+			return w.retryTask(ctx, task, "The import could not be started.", err, logger)
 		}
 
 		// Process batches with checkpoint-before-work pattern to prevent duplicates on crash.
@@ -552,8 +567,8 @@ func (w *UploadWorker) pauseTask(ctx context.Context, task domain.UploadTask, do
 // shown to the customer; err may name internal hosts and goes to the log only.
 func (w *UploadWorker) retryTask(ctx context.Context, task domain.UploadTask, message string, err error, logger *slog.Logger) error {
 	now := time.Now()
-	attempts := w.retries.failed(task.TaskID, now)
-	if attempts >= uploadRetryMinAttempts && now.Sub(task.CreatedAt) >= uploadRetryLimit {
+	attempts, since := w.retries.failed(task.TaskID, task.DoneChunks, now, uploadRetryMax)
+	if now.Sub(since) >= uploadRetryLimit || attempts >= uploadAgeMinAttempts && now.Sub(task.CreatedAt) >= uploadAgeLimit {
 		logger.Error("upload task gave up", "task_id", task.TaskID, "attempts", attempts, "err", err)
 		return w.failTask(ctx, task, errors.New(message), logger)
 	}

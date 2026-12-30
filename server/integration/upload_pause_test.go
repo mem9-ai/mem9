@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,5 +178,46 @@ func TestAbandonedImportIsResetByTheDatabaseClock(t *testing.T) {
 	must(t, err)
 	if len(tasks) != 1 || tasks[0].TaskID != "abandoned" {
 		t.Fatalf("claimed %v, want the abandoned import", tasks)
+	}
+}
+
+// TiDB does not lock rows with SKIP LOCKED, so only the status change decides who
+// owns an import.
+func TestOneImportIsClaimedOnce(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	f := newImportFixture(t, ctx)
+	const count = 10
+	for i := range count {
+		f.add(t, ctx, fmt.Sprint("task-", i), 1)
+	}
+	var mu sync.Mutex
+	claims := map[string]int{}
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 4 {
+				tasks, err := f.tasks.FetchPending(ctx, 5, nil)
+				if err != nil {
+					continue // A write conflict claims nothing.
+				}
+				mu.Lock()
+				for _, task := range tasks {
+					claims[task.TaskID]++
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if len(claims) != count {
+		t.Fatalf("claimed %d of %d imports", len(claims), count)
+	}
+	for id, n := range claims {
+		if n != 1 {
+			t.Errorf("%s was claimed %d times", id, n)
+		}
 	}
 }

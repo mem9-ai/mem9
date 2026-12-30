@@ -165,20 +165,29 @@ func (r *UploadTaskRepoImpl) FetchPending(ctx context.Context, limit int, exclud
 		return nil, fmt.Errorf("fetch pending upload tasks: %w", err)
 	}
 
+	// Whoever changes the status owns the task.
+	claimed := tasks[:0]
 	for _, task := range tasks {
-		_, err := tx.ExecContext(ctx,
-			`UPDATE upload_tasks SET status = 'processing', updated_at = NOW() WHERE task_id = $1`,
+		result, err := tx.ExecContext(ctx,
+			`UPDATE upload_tasks SET status = 'processing', updated_at = NOW() WHERE task_id = $1 AND status = 'pending'`,
 			task.TaskID,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("mark upload task processing: %w", err)
+		}
+		changed, err := result.RowsAffected()
+		if err != nil {
+			return nil, fmt.Errorf("mark upload task processing: %w", err)
+		}
+		if changed == 1 {
+			claimed = append(claimed, task)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("fetch pending upload tasks commit: %w", err)
 	}
-	return tasks, nil
+	return claimed, nil
 }
 
 func (r *UploadTaskRepoImpl) ResetProcessing(ctx context.Context, staleTimeout time.Duration) (int64, error) {
