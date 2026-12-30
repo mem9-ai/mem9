@@ -6,6 +6,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"testing"
 	"time"
 
@@ -39,6 +40,8 @@ func TestListMemories_ChainRejectsOversizedWindowBeforeAnyRead(t *testing.T) {
 		for _, offset := range offsets {
 			t.Run(fmt.Sprintf("%s/%d", name, offset), func(t *testing.T) {
 				srv, memRepo := newChainWindowTestServer()
+				usage := &captureRuntimeUsageManager{enabled: true}
+				srv = srv.WithRuntimeUsage(usage)
 				rr := httptest.NewRecorder()
 				srv.listMemories(rr, makeChainRequestWithNodes(t, http.MethodGet, fmt.Sprintf("/memories?%s&limit=10&offset=%d", query, offset), nil, 2))
 				if rr.Code != http.StatusBadRequest {
@@ -46,6 +49,9 @@ func TestListMemories_ChainRejectsOversizedWindowBeforeAnyRead(t *testing.T) {
 				}
 				if memRepo.lastKeywordLimit != 0 {
 					t.Fatal("a rejected request must not read any node")
+				}
+				if usage.beforeRecallCalls != 0 {
+					t.Fatal("a rejected request must not reserve quota")
 				}
 			})
 		}
@@ -81,9 +87,34 @@ func TestListMemories_SingleSpaceLargeOffsetIsUnaffectedByChainCap(t *testing.T)
 	}
 }
 
-// Bypasses the window check: selection must stay cheap for any budget.
-func TestRecallSelectionDoesNotAllocateFromBudget(t *testing.T) {
-	const hugeBudget = 1_000_000_000_000
+// allocatedBytes reports the heap bytes fn allocates. These tests must not run in
+// parallel, and the budgets below stay small enough that a regression fails the
+// assertion instead of exhausting the machine. A far larger budget would prove
+// nothing: Go ignores map size hints that cannot be satisfied.
+func allocatedBytes(fn func()) uint64 {
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	fn()
+	runtime.ReadMemStats(&after)
+	return after.TotalAlloc - before.TotalAlloc
+}
+
+const maxWindowTestAllocation = 4 << 20
+
+func TestListMemories_ChainKeywordMergeIsSizedFromRows(t *testing.T) {
+	srv, _ := newChainWindowTestServer()
+	req := makeChainRequestWithNodes(t, http.MethodGet, fmt.Sprintf("/memories?q=timezone&search_mode=keyword&memory_type=insight&limit=10&offset=%d", maxChainListWindow-10), nil, 2)
+	rr := httptest.NewRecorder()
+	if got := allocatedBytes(func() { srv.listMemories(rr, req) }); got > maxWindowTestAllocation {
+		t.Fatalf("allocated %d bytes for one row per node", got)
+	}
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestRecallSelectionIsSizedFromCandidates(t *testing.T) {
+	const budget = 1_000_000
 	confidence := 90
 	candidates := []service.RecallCandidate{{
 		Memory:     domain.Memory{ID: "m1", Content: "Bosn's timezone is Asia/Shanghai.", Confidence: &confidence},
@@ -92,25 +123,29 @@ func TestRecallSelectionDoesNotAllocateFromBudget(t *testing.T) {
 	profile := buildRecallQueryProfile("what timezone does Bosn use")
 	selectors := map[string]func() []domain.Memory{
 		"top": func() []domain.Memory {
-			got, _ := selectTopRecallCandidates(profile.shape, hugeBudget, 0, false, candidates, nil)
+			got, _ := selectTopRecallCandidates(profile.shape, budget, 0, false, candidates, nil)
 			return got
 		},
 		"balanced": func() []domain.Memory {
-			got, _, _ := selectBalancedRecallCandidates(profile, hugeBudget, candidates, nil)
+			got, _, _ := selectBalancedRecallCandidates(profile, budget, candidates, nil)
 			return got
 		},
 		"enumeration": func() []domain.Memory {
-			got, _, _ := selectEnumerationRecallCandidates(profile, hugeBudget, candidates, nil)
+			got, _, _ := selectEnumerationRecallCandidates(profile, budget, candidates, nil)
 			return got
 		},
 		"spanish overview": func() []domain.Memory {
-			got, _, _ := selectSpanishOverviewCandidates(profile, hugeBudget, candidates, nil)
+			got, _, _ := selectSpanishOverviewCandidates(profile, budget, candidates, nil)
 			return got
 		},
 	}
 	for name, run := range selectors {
 		t.Run(name, func(t *testing.T) {
-			if got := run(); len(got) != 1 {
+			var got []domain.Memory
+			if bytes := allocatedBytes(func() { got = run() }); bytes > maxWindowTestAllocation {
+				t.Fatalf("allocated %d bytes for one candidate", bytes)
+			}
+			if len(got) != 1 {
 				t.Fatalf("selected = %d, want 1", len(got))
 			}
 		})
