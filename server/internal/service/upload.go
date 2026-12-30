@@ -245,8 +245,10 @@ func (w *UploadWorker) Run(ctx context.Context) error {
 			for _, task := range tasks {
 				slots <- struct{}{}
 				running.Add(1)
+				w.retries.start(task.TaskID)
 				go func() {
 					defer func() {
+						w.retries.finish(task.TaskID)
 						<-slots
 						running.Done()
 					}()
@@ -568,7 +570,11 @@ func (w *UploadWorker) pauseTask(ctx context.Context, task domain.UploadTask, do
 func (w *UploadWorker) retryTask(ctx context.Context, task domain.UploadTask, message string, err error, logger *slog.Logger) error {
 	now := time.Now()
 	attempts, since := w.retries.failed(task.TaskID, task.DoneChunks, now, uploadRetryMax)
-	if now.Sub(since) >= uploadRetryLimit || attempts >= uploadAgeMinAttempts && now.Sub(task.CreatedAt) >= uploadAgeLimit {
+	limit := uploadRetryLimit
+	if errors.Is(err, os.ErrNotExist) {
+		limit = uploadMissingLimit
+	}
+	if now.Sub(since) >= limit || attempts >= uploadAgeMinAttempts && now.Sub(task.CreatedAt) >= uploadAgeLimit {
 		logger.Error("upload task gave up", "task_id", task.TaskID, "attempts", attempts, "err", err)
 		return w.failTask(ctx, task, errors.New(message), logger)
 	}

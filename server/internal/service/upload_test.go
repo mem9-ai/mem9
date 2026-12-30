@@ -570,7 +570,8 @@ func TestUploadWorkerRetriesWhatCanPassAndKeepsTheFile(t *testing.T) {
 		"file on another instance":      {&uploadTenantRepo{}, time.Hour, true, 4, time.Hour, domain.TaskPending, ""},
 		"short outage, old import":      {&uploadTenantRepo{}, 30 * 24 * time.Hour, false, 3, time.Minute, domain.TaskPending, unreachable},
 		"failing for a day":             {&uploadTenantRepo{}, 25 * time.Hour, false, 50, 24 * time.Hour, domain.TaskFailed, unreachable},
-		"file missing for a day":        {&uploadTenantRepo{}, 25 * time.Hour, true, 50, 24 * time.Hour, domain.TaskFailed, "The uploaded file is no longer available. Upload it again."},
+		"file missing for a day":        {&uploadTenantRepo{}, 25 * time.Hour, true, 50, 24 * time.Hour, domain.TaskPending, ""},
+		"file missing for three days":   {&uploadTenantRepo{}, 73 * time.Hour, true, 50, 72 * time.Hour, domain.TaskFailed, "The uploaded file is no longer available. Upload it again."},
 		"very old, restarts in between": {&uploadTenantRepo{}, 8 * 24 * time.Hour, true, 9, time.Hour, domain.TaskFailed, "The uploaded file is no longer available. Upload it again."},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -634,6 +635,37 @@ func TestUploadRetriesWaitLongerEachTimeAndAreForgotten(t *testing.T) {
 	retries.yield("task-b", start)
 	if attempts, _ := retries.failed("task-b", 0, start, uploadRetryMax); attempts != 1 {
 		t.Fatalf("giving others a turn counted as a failure: %d", attempts)
+	}
+}
+
+func TestRunningAndPausedImportsAreExcludedOnlyWhileNeeded(t *testing.T) {
+	var retries uploadRetries
+	now := time.Now()
+	retries.start("running")
+	retries.yield("paused", now)
+	if waiting, all := retries.excluded(now); len(waiting) != 2 || len(all) != 2 {
+		t.Fatalf("excluded %v and %v, want both imports", waiting, all)
+	}
+	retries.finish("running")
+	// A paused import is healthy. After its wait it goes in the order of the queue.
+	if waiting, all := retries.excluded(now.Add(uploadRetryBase)); len(waiting) != 0 || len(all) != 0 {
+		t.Fatalf("excluded %v and %v, want none", waiting, all)
+	}
+}
+
+func TestUploadWorkerRunReturnsAfterStop(t *testing.T) {
+	worker := NewUploadWorker(&uploadTaskStatusRepo{}, nil, nil, nil, nil, "", 0, 0, false, ModeSmart, nil, 1, nil, nil)
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(context.Background()) }()
+	worker.Stop()
+	worker.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run() did not return after Stop()")
 	}
 }
 

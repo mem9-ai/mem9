@@ -166,11 +166,12 @@ func (r *UploadTaskRepoImpl) FetchPending(ctx context.Context, limit int, exclud
 	}
 
 	// Whoever changes the status owns the task.
+	// done_chunks must still be what was read, or a done part would run again.
 	claimed := tasks[:0]
 	for _, task := range tasks {
 		result, err := tx.ExecContext(ctx,
-			`UPDATE upload_tasks SET status = 'processing', updated_at = NOW() WHERE task_id = $1 AND status = 'pending'`,
-			task.TaskID,
+			`UPDATE upload_tasks SET status = 'processing', updated_at = NOW() WHERE task_id = $1 AND status = 'pending' AND done_chunks = $2`,
+			task.TaskID, task.DoneChunks,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("mark upload task processing: %w", err)

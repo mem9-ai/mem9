@@ -138,11 +138,12 @@ func (r *UploadTaskRepoImpl) FetchPending(ctx context.Context, limit int, exclud
 
 	// TiDB accepts FOR UPDATE SKIP LOCKED but does not lock with it, so another
 	// instance may have read the same rows. Whoever changes the status owns the task.
+	// done_chunks must still be what was read, or a done part would run again.
 	claimed := tasks[:0]
 	for _, task := range tasks {
 		result, err := tx.ExecContext(ctx,
-			`UPDATE upload_tasks SET status = 'processing', updated_at = NOW() WHERE task_id = ? AND status = 'pending'`,
-			task.TaskID,
+			`UPDATE upload_tasks SET status = 'processing', updated_at = NOW() WHERE task_id = ? AND status = 'pending' AND done_chunks = ?`,
+			task.TaskID, task.DoneChunks,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("mark upload task processing: %w", err)

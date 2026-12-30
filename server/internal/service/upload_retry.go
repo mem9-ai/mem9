@@ -11,6 +11,9 @@ const (
 	// uploadRetryLimit is how long an import may fail on this instance without any
 	// progress before it ends.
 	uploadRetryLimit = 24 * time.Hour
+	// uploadMissingLimit is the same for an import whose file is not here. It is
+	// longer, because another instance may have the file and be busy.
+	uploadMissingLimit = 72 * time.Hour
 	// uploadAgeLimit ends imports that fail although restarts keep clearing the
 	// memory of this instance. uploadAgeMinAttempts keeps a short outage from ending
 	// an old import.
@@ -18,7 +21,7 @@ const (
 	uploadAgeMinAttempts = 10
 	// uploadRetryMemory is how long an import that is due may stay unclaimed here
 	// before it is forgotten, because another instance finished it.
-	uploadRetryMemory = 6 * time.Hour
+	uploadRetryMemory = 48 * time.Hour
 	// maxUploadsExcluded bounds the exclusion list of one query, far above any
 	// expected number of failing imports. Beyond it, failing imports can take slots
 	// before new ones again.
@@ -29,8 +32,9 @@ const (
 // run again. It is not stored: another instance may have the file or the
 // connection this one lacks, and after a restart one early attempt does no harm.
 type uploadRetries struct {
-	mu    sync.Mutex
-	tasks map[string]uploadRetry
+	mu      sync.Mutex
+	tasks   map[string]uploadRetry
+	running map[string]struct{}
 }
 
 type uploadRetry struct {
@@ -76,13 +80,35 @@ func (q *uploadRetries) forget(taskID string) {
 	delete(q.tasks, taskID)
 }
 
-// excluded returns the imports that must wait, and all that failed or paused here.
-// A claim leaves out all of them first, so that others go before second attempts.
+// start and finish keep an import that runs here from being claimed here again. An
+// instance with an older version may put it back into the queue meanwhile.
+func (q *uploadRetries) start(taskID string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.running == nil {
+		q.running = make(map[string]struct{})
+	}
+	q.running[taskID] = struct{}{}
+}
+
+func (q *uploadRetries) finish(taskID string) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	delete(q.running, taskID)
+}
+
+// excluded returns the imports that run here or must wait, and those together with
+// all that failed here. A claim leaves out the longer list first, so that others go
+// before second attempts.
 func (q *uploadRetries) excluded(now time.Time) (waiting, all []string) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	for id := range q.running {
+		waiting, all = append(waiting, id), append(all, id)
+	}
 	for id, retry := range q.tasks {
-		if now.After(retry.until.Add(uploadRetryMemory)) {
+		paused := retry.attempts == 0 && !now.Before(retry.until)
+		if paused || now.After(retry.until.Add(uploadRetryMemory)) {
 			delete(q.tasks, id)
 			continue
 		}
