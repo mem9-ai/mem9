@@ -837,6 +837,13 @@ func (s *Server) listMemories(w http.ResponseWriter, r *http.Request) {
 		cancelRecallBudget()
 	}()
 
+	if auth.IsChain() {
+		if err = validateChainListWindow(filter); err != nil {
+			listObservation.recordResponseWrite(s.handleError(r.Context(), w, err))
+			return
+		}
+	}
+
 	appIDFilter, err := parseAppIDFilter(q)
 	if err != nil {
 		listObservation.recordResponseWrite(s.handleError(r.Context(), w, err))

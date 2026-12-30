@@ -2067,7 +2067,7 @@
         "name": "offset",
         "in": "query",
         "required": false,
-        "description": "Pagination offset. Negative values are treated as 0.",
+        "description": "Pagination offset. Negative values are treated as 0. With a Space Chain key, offset plus limit must not exceed 100000; larger values return 400.",
         "schema": {
           "type": "integer",
           "minimum": 0

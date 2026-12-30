@@ -1060,11 +1060,11 @@ func selectBalancedRecallCandidates(
 	}
 
 	if seen == nil {
-		seen = make(map[string]struct{}, budget)
+		seen = make(map[string]struct{}, minInt(budget, len(deduped)))
 	}
 
 	queryTokens := extractRecallQueryTokens(profile.lower)
-	coverageSeen := make(map[string]struct{}, budget*2)
+	coverageSeen := make(map[string]struct{}, 2*minInt(budget, len(deduped)))
 	selected := make([]domain.Memory, 0, minInt(budget, len(deduped)))
 	cutoffReason := "budget_exhausted"
 	lastConfidence := -1
@@ -1143,11 +1143,11 @@ func selectEnumerationRecallCandidates(
 	}
 
 	if seen == nil {
-		seen = make(map[string]struct{}, budget)
+		seen = make(map[string]struct{}, minInt(budget, len(deduped)))
 	}
 
 	queryTokens := extractRecallQueryTokens(profile.lower)
-	coverageSeen := make(map[string]struct{}, budget*2)
+	coverageSeen := make(map[string]struct{}, 2*minInt(budget, len(deduped)))
 	selected := make([]domain.Memory, 0, minInt(budget, len(deduped)))
 	cutoffReason := "budget_exhausted"
 
@@ -1337,7 +1337,7 @@ func selectTopRecallCandidates(
 	}
 
 	if seen == nil {
-		seen = make(map[string]struct{}, budget)
+		seen = make(map[string]struct{}, minInt(budget, len(deduped)))
 	}
 
 	selected := make([]domain.Memory, 0, minInt(budget, len(deduped)))
