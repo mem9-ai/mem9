@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/qiffang/mnemos/server/internal/background"
 	"github.com/qiffang/mnemos/server/internal/config"
 	"github.com/qiffang/mnemos/server/internal/credentials"
 	"github.com/qiffang/mnemos/server/internal/embed"
@@ -141,14 +142,17 @@ func main() {
 	}
 	allowLocalWebhookHTTP := cfg.Env != "prod" && cfg.Env != "production"
 	webhookSvc := webhook.NewService(webhookStore, webhookSecretEncryptor, allowLocalWebhookHTTP)
+	// work holds everything that must end before the resources it uses are closed.
+	work := background.NewGroup()
+
 	webhookWorkerCtx, webhookWorkerCancel := context.WithCancel(context.Background())
 	defer webhookWorkerCancel()
-	go func() {
+	work.Go("webhook dispatcher", func(context.Context) {
 		err := webhook.NewDispatcher(webhookStore, webhookSvc, webhook.DispatcherConfig{}, logger).Run(webhookWorkerCtx)
 		if err != nil && err != context.Canceled {
 			logger.Error("webhook dispatcher stopped", "err", err)
 		}
-	}()
+	})
 	go func() {
 		if err := webhookStore.EnsureDeliveryIndex(webhookWorkerCtx); err != nil {
 			logger.Warn("webhook delivery index not created; webhook reads stay slow until a later start creates it", "err", err)
@@ -198,13 +202,8 @@ func main() {
 		logger.Error("failed to initialize metering writer", "err", err)
 		os.Exit(1)
 	}
-	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := meteringWriter.Close(ctx); err != nil {
-			logger.Error("metering close error", "err", err)
-		}
-	}()
+	meteringWriters := []metering.Writer{meteringWriter}
+	defer func() { closeMetering(logger, meteringWriters) }()
 	if cfg.MeteringEnabled && cfg.MeteringURL == "" {
 		logger.Warn("MNEMO_METERING_ENABLED=true but MNEMO_METERING_URL empty; metering disabled")
 	}
@@ -230,13 +229,7 @@ func main() {
 			logger.Error("failed to initialize runtime usage metering writer", "err", err)
 			os.Exit(1)
 		}
-		defer func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if err := runtimeUsageMetering.Close(ctx); err != nil {
-				logger.Error("runtime usage metering close error", "err", err)
-			}
-		}()
+		meteringWriters = append(meteringWriters, runtimeUsageMetering)
 		logger.Info("runtime usage metering writer initialized", "enabled", true)
 	}
 	runtimeUsageClient := runtimeusage.NewHTTPClient(cfg.RuntimeUsageBaseURL, cfg.RuntimeUsageInternalSecret, cfg.RuntimeUsageTimeout)
@@ -246,12 +239,12 @@ func main() {
 		var runtimeUsageWorkerCtx context.Context
 		runtimeUsageWorkerCtx, runtimeUsageWorkerCancel = context.WithCancel(context.Background())
 		defer runtimeUsageWorkerCancel()
-		go func() {
+		work.Go("usage outbox worker", func(context.Context) {
 			err := runtimeusage.NewWorker(runtimeUsageStore, runtimeUsageClient, runtimeUsageMetering, logger).Run(runtimeUsageWorkerCtx)
 			if err != nil && err != context.Canceled {
 				logger.Error("runtime usage outbox worker stopped", "err", err)
 			}
-		}()
+		})
 	}
 	logger.Info("runtime usage initialized", "enabled", cfg.RuntimeUsageEnabled)
 
@@ -345,6 +338,7 @@ func main() {
 		WithMetering(meteringWriter).
 		WithRuntimeUsage(runtimeUsageManager).
 		WithWebhookService(webhookSvc).
+		WithBackground(work).
 		WithActivityTracker(activityTracker).
 		WithDisableSessionSave(cfg.DisableSessionSave).
 		WithAssistantFactExtraction(cfg.FactExtractionIncludeAssistant).
@@ -354,7 +348,7 @@ func main() {
 
 	httpSrv := &http.Server{
 		Addr:           ":" + cfg.Port,
-		Handler:        router,
+		Handler:        trackRequests(work, router),
 		ReadTimeout:    10 * time.Second,
 		WriteTimeout:   15 * time.Minute, // keep transport timeout above sync ingest so callers can receive structured 504s
 		IdleTimeout:    60 * time.Second,
@@ -362,8 +356,6 @@ func main() {
 	}
 
 	// Upload worker (async file ingest).
-	workerCtx, workerCancel := context.WithCancel(context.Background())
-	defer workerCancel()
 	uploadWorker := service.NewUploadWorker(
 		uploadTaskRepo,
 		tenantRepo,
@@ -381,37 +373,45 @@ func main() {
 		activityTracker,
 		service.WithAssistantFactExtraction(cfg.FactExtractionIncludeAssistant),
 	)
-	go func() {
-		if err := uploadWorker.Run(workerCtx); err != nil {
+	work.Go("import worker", func(ctx context.Context) {
+		if err := uploadWorker.Run(ctx); err != nil {
 			logger.Error("upload worker error", "err", err)
 		}
-	}()
+	})
 
-	// Graceful shutdown.
+	signals := make(chan os.Signal, 1)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	serveErr := make(chan error, 1)
 	go func() {
-		sigCh := make(chan os.Signal, 1)
-		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-		sig := <-sigCh
-		logger.Info("received signal, shutting down", "signal", sig)
-
-		if runtimeUsageWorkerCancel != nil {
-			runtimeUsageWorkerCancel()
-		}
-		webhookWorkerCancel()
-		workerCancel() // Stop upload worker first.
-
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := httpSrv.Shutdown(ctx); err != nil {
-			logger.Error("shutdown error", "err", err)
-		}
+		logger.Info("starting mnemo server", "port", cfg.Port)
+		serveErr <- httpSrv.ListenAndServe()
 	}()
 
-	logger.Info("starting mnemo server", "port", cfg.Port)
-	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	var sig os.Signal
+	select {
+	case err := <-serveErr:
 		logger.Error("server error", "err", err)
 		os.Exit(1)
+	case sig = <-signals:
 	}
+	// A second Ctrl-C stops the process at once.
+	signal.Reset(syscall.SIGINT)
+	logger.Info("received signal, shutting down", "signal", sig, "timeout", cfg.ShutdownTimeout.String())
+
+	// These leave their unfinished work in the database for another instance.
+	if runtimeUsageWorkerCancel != nil {
+		runtimeUsageWorkerCancel()
+	}
+	webhookWorkerCancel()
+	uploadWorker.Stop()
+
+	delay := cfg.ShutdownDelay
+	if sig == syscall.SIGINT {
+		delay = 0 // No load balancer behind a terminal.
+	}
+	drain(logger, httpSrv, work, delay, cfg.ShutdownTimeout)
+	// The deferred closes run now, in reverse order: metering, tenant databases,
+	// then the control-plane database.
 	logger.Info("server stopped")
 }
 

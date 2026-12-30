@@ -582,6 +582,22 @@ func TestUploadWorkerKeepsTheFileWhenTheTenantPoolIsFull(t *testing.T) {
 	}
 }
 
+func TestUploadWorkerRunReturnsAfterStop(t *testing.T) {
+	worker := NewUploadWorker(&uploadTaskStatusRepo{}, nil, nil, nil, nil, "", 0, 0, false, ModeSmart, nil, 1, nil, nil)
+	done := make(chan error, 1)
+	go func() { done <- worker.Run(context.Background()) }()
+	worker.Stop()
+	worker.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run() error = %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run() did not return after Stop()")
+	}
+}
+
 func makeMessages(n int) []IngestMessage {
 	msgs := make([]IngestMessage, n)
 	for i := range msgs {

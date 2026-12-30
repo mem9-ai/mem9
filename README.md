@@ -373,6 +373,8 @@ Spaces appear as fingerprints, never as keys, in the same format as `tenant` in 
 | `MNEMO_TENANT_POOL_MAX_OPEN` | No | `10` | Max open connections per tenant database handle |
 | `MNEMO_TENANT_POOL_CONNECT_TIMEOUT` | No | `3s` | Timeout for tenant pool cold-connect ping/open attempts |
 | `MNEMO_TENANT_POOL_IDLE_TIMEOUT` | No | `10m` | Idle timeout for tenant database handles |
+| `MNEMO_SHUTDOWN_TIMEOUT` | No | `25s` | Time between the stop signal and the exit, at least `10s` longer than `MNEMO_SHUTDOWN_DELAY`. Running requests and accepted writes finish first; what is left 8 seconds before the end is canceled and logged. Keep it shorter than the grace period of your supervisor, which is 30 seconds by default in Kubernetes. One LLM call can take up to two minutes, so raise both if you can |
+| `MNEMO_SHUTDOWN_DELAY` | No | `3s` | How long the server keeps accepting requests after `SIGTERM`, while load balancers still send some. Part of the shutdown timeout. Set `0s` if a `preStop` hook already waits |
 | `MNEMO_TENANT_POOL_TOTAL_LIMIT` | No | `200` | Tenant database handles kept ready across the process. When it is reached, the least recently used one makes room |
 | `MNEMO_CLUSTER_BLACKLIST` | No | — | Comma-separated TiDB cluster IDs whose spend-limit errors should be translated to HTTP 429 instead of 503 |
 

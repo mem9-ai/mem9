@@ -60,11 +60,11 @@ func (s *Server) finalizeRuntimeUsageRecallSuccess(
 ) error {
 	ctx, cancel, budgetLimited := runtimeUsageRecallFinalizeContext(parent)
 	done := make(chan error, 1)
-	go func() {
+	s.background.Go("recall usage commit", func(context.Context) {
 		done <- s.runtimeUsage.AfterRecallSuccess(ctx, lease, result)
-	}()
+	})
 	finishInBackground := func() {
-		go func() {
+		s.background.Go("recall usage commit", func(context.Context) {
 			err := <-done
 			cancel()
 			if err != nil {
@@ -74,7 +74,7 @@ func (s *Server) finalizeRuntimeUsageRecallSuccess(
 					runtimeUsageFinalizeErrorDetails(lease),
 				)
 			}
-		}()
+		})
 	}
 	select {
 	case err := <-done:
@@ -125,10 +125,10 @@ func withRuntimeUsagePostFailureContext(parent context.Context, run func(context
 
 func (s *Server) afterRuntimeUsageRecallFailure(parent context.Context, lease *runtimeusage.OperationLease, cause error) {
 	ctx, cancel, _ := runtimeUsageRecallFinalizeContext(parent)
-	go func() {
+	s.background.Go("recall usage release", func(context.Context) {
 		defer cancel()
 		s.runtimeUsage.AfterRecallFailure(ctx, lease, cause)
-	}()
+	})
 }
 
 func (s *Server) afterRuntimeUsageMemoryCreateFailure(parent context.Context, lease *runtimeusage.OperationLease, cause error) {

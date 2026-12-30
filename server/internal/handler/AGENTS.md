@@ -67,6 +67,7 @@ These may be wired up or removed in a future cleanup pass.
 
 ## Anti-patterns
 
+- Do NOT start work that outlives the request with a bare `go` statement. Use `s.background.Go`, or the work is lost when the server stops. A test enforces this.
 - Do NOT put business reconciliation, embedding, or SQL logic in handlers.
 - Do NOT add one-off JSON response writers.
 - Do NOT bypass the tenant/API-key middleware when adding tenant-scoped routes.

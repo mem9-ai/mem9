@@ -19,6 +19,7 @@ import (
 	chimw "github.com/go-chi/chi/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
+	"github.com/qiffang/mnemos/server/internal/background"
 	"github.com/qiffang/mnemos/server/internal/domain"
 	"github.com/qiffang/mnemos/server/internal/embed"
 	"github.com/qiffang/mnemos/server/internal/llm"
@@ -52,6 +53,7 @@ type Server struct {
 	activity              *service.ActivityTracker
 	startedAt             time.Time
 	svcCache              sync.Map
+	background            *background.Group
 	chainRecallStopScore  float64
 	disableSessionSave    bool
 	includeAssistantFacts bool
@@ -94,6 +96,14 @@ func NewServer(
 		recallRequestTimeout:  defaultRecallRequestTimeout,
 		recallResponseReserve: defaultRecallResponseReserve,
 	}
+}
+
+// WithBackground tracks the work that continues after a response in group, so the
+// process can wait for it before it stops. Handlers must start such work with
+// s.background.Go, never with a bare go statement.
+func (s *Server) WithBackground(group *background.Group) *Server {
+	s.background = group
+	return s
 }
 
 func (s *Server) WithSpaceChainService(chains *service.SpaceChainService, stopScore float64) *Server {
