@@ -27,3 +27,13 @@
   from = "/your-memory/*"
   to = "/your-memory/index.html"
   status = 200
+
+# Security headers for every file this site serves. Paths proxied to another
+# origin, such as /console/* and /your-memory/api/*, keep that origin's headers.
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Content-Type-Options = "nosniff"
+    # Other sites must not embed these pages. X-Frame-Options covers old browsers.
+    X-Frame-Options = "DENY"
+    Content-Security-Policy = "frame-ancestors 'none'"
