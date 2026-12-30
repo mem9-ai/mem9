@@ -36,7 +36,7 @@ func selectSpanishOverviewCandidates(profile recallQueryProfile, budget int, can
 	}
 	ranked := dedupeRecallCandidates(profile.shape, candidates)
 	if seen == nil {
-		seen = make(map[string]struct{}, budget)
+		seen = make(map[string]struct{}, minInt(budget, len(ranked)))
 	}
 	selected := make([]domain.Memory, 0, minInt(budget, len(ranked)))
 	type sessionKey struct{ app, agent, session string }
