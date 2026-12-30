@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sort"
 	"strings"
@@ -344,6 +345,21 @@ func (s *Server) chainDeleteGroups(ctx context.Context, auth *domain.AuthInfo, i
 	return groups, nil
 }
 
+// maxChainListWindow caps offset plus limit for chain keys, matching the
+// all-types cap for a single Space. Chain paging asks every node for
+// offset+limit rows, so the window has to be bounded before any node is read.
+const maxChainListWindow = 100000
+
+func validateChainListWindow(filter domain.MemoryFilter) error {
+	if filter.Offset > maxChainListWindow-filter.Limit {
+		return &domain.ValidationError{
+			Field:   "offset",
+			Message: fmt.Sprintf("offset plus limit exceeds the Space Chain maximum of %d", maxChainListWindow),
+		}
+	}
+	return nil
+}
+
 func (s *Server) listChainMemories(ctx context.Context, auth *domain.AuthInfo, filter domain.MemoryFilter) ([]domain.Memory, int, error) {
 	if auth == nil || auth.Chain == nil || len(auth.Chain.Nodes) == 0 {
 		return nil, 0, &domain.ValidationError{Message: "Space Chain has no nodes."}
@@ -473,7 +489,13 @@ func (s *Server) listChainMemoriesContentKeyword(ctx context.Context, auth *doma
 		return nil, 0, err
 	}
 
-	combined := make([]domain.Memory, 0, perNodeFilter.Limit*len(auth.Chain.Nodes))
+	// Size from the rows found, never from the requested window: an oversized
+	// allocation is a fatal runtime error that Recoverer cannot catch.
+	rows := 0
+	for _, page := range results {
+		rows += len(page)
+	}
+	combined := make([]domain.Memory, 0, rows)
 	for _, page := range results {
 		combined = append(combined, page...)
 	}
