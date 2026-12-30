@@ -666,7 +666,15 @@ func (r *MemoryRepo) BulkCreate(ctx context.Context, memories []*domain.Memory) 
 			return fmt.Errorf("bulk insert memory %s: %w", m.ID, execErr)
 		}
 	}
-	return tx.Commit()
+	// TiDB can report a duplicate only here, depending on its settings.
+	if err := tx.Commit(); err != nil {
+		var mysqlErr *mysql.MySQLError
+		if errors.As(err, &mysqlErr) && mysqlErr.Number == 1062 {
+			return fmt.Errorf("bulk insert memories: %w", domain.ErrDuplicateKey)
+		}
+		return err
+	}
+	return nil
 }
 
 // VectorSearch performs ANN search using cosine distance.

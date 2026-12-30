@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/google/uuid"
@@ -386,7 +387,13 @@ func (w *UploadWorker) processTask(ctx context.Context, task domain.UploadTask) 
 		}
 
 		// Record each part before its work. If the process dies in the middle, the
-		// part is skipped, because ingesting it again could store facts twice.
+		// part is skipped, because ingesting it again could store facts twice. The
+		// import then says that it may be incomplete.
+		if doneChunks > 0 && strings.Contains(task.ErrorMsg, domain.UploadInterruptedNote) {
+			if err := w.markIncomplete(ctx, &task, doneChunks-1, len(chunks), 0, logger); err != nil {
+				return err
+			}
+		}
 		for i, chunk := range chunks {
 			if i < doneChunks {
 				continue
@@ -593,8 +600,8 @@ func uploadStatusContext(ctx context.Context) (context.Context, context.CancelFu
 }
 
 // uploadIncompleteNote stays with an import from its first part that was stored
-// only in part, through pauses and retries, to its end.
-const uploadIncompleteNote = "Some parts were imported incompletely."
+// only in part or interrupted, through pauses and retries, to its end.
+const uploadIncompleteNote = "Some parts may be incomplete."
 
 func incompleteNote(task domain.UploadTask) string {
 	if strings.Contains(task.ErrorMsg, uploadIncompleteNote) {
@@ -628,11 +635,12 @@ func (w *UploadWorker) retryPart(ctx context.Context, task domain.UploadTask, pa
 	defer cancel()
 	// The part may be recorded as done already. Without this it would be skipped.
 	if progressErr := w.tasks.UpdateProgress(statusCtx, task.TaskID, part); progressErr != nil {
+		// The import stays in processing. Whoever resets it marks it as interrupted.
 		logger.Error("upload part failed and its progress could not be taken back; it will be skipped", "task_id", task.TaskID, "part", part+1, "err", progressErr)
 		return fmt.Errorf("take back import progress: %w", errors.Join(progressErr, err))
 	}
 	task.DoneChunks = part
-	return w.retryWithin(ctx, task, uploadPartRetryMax, fmt.Sprintf("Imported %d of %d parts. The next part failed.", part, total), err, logger)
+	return w.retryWithin(statusCtx, task, uploadPartRetryMax, fmt.Sprintf("Imported %d of %d parts. The next part failed.", part, total), err, logger)
 }
 
 // uploadMemoryID gives a memory of an import the same ID in every attempt.
@@ -722,6 +730,8 @@ func (w *UploadWorker) failTask(ctx context.Context, task domain.UploadTask, err
 	if logger == nil {
 		logger = slog.Default()
 	}
+	ctx, cancel := uploadStatusContext(ctx)
+	defer cancel()
 	w.retries.forget(task.TaskID)
 	// Update status first, then cleanup file - ensures terminal state is durable
 	if updateErr := w.tasks.UpdateStatus(ctx, task.TaskID, domain.TaskFailed, err.Error()); updateErr != nil {
@@ -876,6 +886,10 @@ func resolveUploadAppID(appID string, appIDSet bool, legacyAppID string, legacyA
 func parseSessionFile(data []byte) (SessionFile, error) {
 	var file SessionFile
 	if err := json.Unmarshal(data, &file); err == nil && (len(file.Messages) > 0 || file.AgentID != "" || file.SessionID != "" || file.appIDSet || file.appIDLegacySet) {
+		// The columns hold 100 characters. Every attempt would fail after its LLM calls.
+		if utf8.RuneCountInString(file.SessionID) > 100 || utf8.RuneCountInString(file.AgentID) > 100 {
+			return SessionFile{}, errors.New("session_id and agent_id must have at most 100 characters")
+		}
 		return file, nil
 	}
 

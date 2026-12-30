@@ -1781,6 +1781,36 @@ func TestReconcileTagsClamped(t *testing.T) {
 	}
 }
 
+func TestRefusedDeleteOfPinnedMemoryIsNoWarning(t *testing.T) {
+	calls := 0
+	mockLLM := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		resp := `{"facts": [{"text": "No longer uses Python"}]}`
+		if calls > 1 {
+			resp = `{"memory": [{"id": "0", "text": "Uses Python", "event": "DELETE"}]}`
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]string{"content": resp}}},
+		})
+	}))
+	defer mockLLM.Close()
+
+	memRepo := &memoryRepoMock{vectorResults: []domain.Memory{
+		{ID: "pinned-1", Content: "Uses Python", MemoryType: domain.TypePinned, State: domain.StateActive},
+	}}
+	svc := NewIngestService(memRepo, llm.New(llm.Config{APIKey: "test-key", BaseURL: mockLLM.URL, Model: "test-model"}), nil, "auto-model", ModeSmart)
+	result, err := svc.Ingest(context.Background(), "agent-1", IngestRequest{
+		Mode: ModeSmart, SessionID: "session", AgentID: "agent-1",
+		Messages: []IngestMessage{{Role: "user", Content: "I no longer use Python"}},
+	})
+	if err != nil || calls < 2 {
+		t.Fatalf("Ingest() error = %v after %d LLM calls", err, calls)
+	}
+	if result.Status != "complete" || result.Warnings != 0 || result.NothingApplied() {
+		t.Fatalf("result = %+v, want complete without warnings", result)
+	}
+}
+
 func TestReconcilePinnedFallbackCarriesTags(t *testing.T) {
 	t.Parallel()
 

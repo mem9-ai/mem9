@@ -338,13 +338,22 @@ func TestSessionImportTellsWhatItCouldNotStore(t *testing.T) {
 		t.Fatalf("the file is gone: %v", err)
 	}
 
+	// Another instance recorded the second part and died before it stored anything.
+	exec(t, ctx, f.db, "UPDATE upload_tasks SET status = 'processing', done_chunks = 2, error_msg = NULL, updated_at = NOW() - INTERVAL 1 HOUR")
+
 	broken.Store(false)
 	second := worker()
 	f.stopWhenEnded(ctx, second, "task-1")
 	must(t, second.Run(ctx))
 	task, err = f.tasks.GetByID(ctx, "task-1")
 	must(t, err)
-	if task.Status != domain.TaskDone || task.DoneChunks != 2 || task.ErrorMsg != "" {
-		t.Fatalf("status %s, %d parts, error %q, want a complete import", task.Status, task.DoneChunks, task.ErrorMsg)
+	// The second part is not imported again, but the customer learns that it may be missing.
+	if task.Status != domain.TaskDone || task.DoneChunks != 2 || task.ErrorMsg != "Some parts may be incomplete." {
+		t.Fatalf("status %s, %d parts, error %q, want an import that names its doubt", task.Status, task.DoneChunks, task.ErrorMsg)
+	}
+	var memories int
+	must(t, f.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM memories WHERE state = 'active'").Scan(&memories))
+	if memories != 1 {
+		t.Fatalf("%d memories, want the one of the first part", memories)
 	}
 }
