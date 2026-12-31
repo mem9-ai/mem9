@@ -21,6 +21,11 @@ import (
 	"github.com/qiffang/mnemos/server/internal/tenant"
 )
 
+const (
+	defaultProvisionDBReadinessTimeout = 30 * time.Second
+	defaultProvisionDBRetryDelay       = 500 * time.Millisecond
+)
+
 type utmRepo interface {
 	Create(ctx context.Context, utm *domain.TenantUTM) error
 }
@@ -41,8 +46,10 @@ type TenantService struct {
 	autoDims          int
 	clientDims        int
 	ftsEnabled        bool
-	encryptor         encrypt.Encryptor
-	claimURLEncryptor encrypt.Encryptor
+	encryptor                   encrypt.Encryptor
+	claimURLEncryptor           encrypt.Encryptor
+	provisionDBReadinessTimeout time.Duration
+	provisionDBRetryDelay       time.Duration
 }
 
 type APIKeyStatusResult struct {
@@ -324,11 +331,22 @@ func (s *TenantService) Provision(ctx context.Context, req ProvisionRequest) (*P
 	// Use plaintext password for DSN (DBPassword in t is encrypted for storage)
 	plainTenant := *t
 	plainTenant.DBPassword = info.Password
-	db, err := s.pool.Get(ctx, tenantID, plainTenant.DSNForBackend(s.pool.Backend()))
+	db, attempts, err := s.getProvisionDB(ctx, tenantID, plainTenant.DSNForBackend(s.pool.Backend()))
 	if err != nil {
+		if s.logger != nil {
+			s.logger.Error("tenant db readiness failed",
+				"tenant_id", logsafe.TenantID(tenantID),
+				"attempts", attempts,
+				"err", logsafe.Error(err, tenantID))
+		}
 		metrics.ProvisionTotal.WithLabelValues("error").Inc()
 		s.logProvisionFailure(ctx, tenantID, req, err)
 		return nil, fmt.Errorf("get tenant db: %w", err)
+	}
+	if attempts > 1 && s.logger != nil {
+		s.logger.Info("tenant db became ready after retry",
+			"tenant_id", logsafe.TenantID(tenantID),
+			"attempts", attempts)
 	}
 
 	t0 = time.Now()
@@ -378,6 +396,43 @@ func (s *TenantService) Provision(ctx context.Context, req ProvisionRequest) (*P
 	}
 
 	return &ProvisionResult{ID: apiKey}, nil
+}
+
+func (s *TenantService) getProvisionDB(ctx context.Context, tenantID, dsn string) (*sql.DB, int, error) {
+	timeout := s.provisionDBReadinessTimeout
+	if timeout <= 0 {
+		timeout = defaultProvisionDBReadinessTimeout
+	}
+	retryDelay := s.provisionDBRetryDelay
+	if retryDelay <= 0 {
+		retryDelay = defaultProvisionDBRetryDelay
+	}
+	readyCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var lastErr error
+	attempts := 0
+	for {
+		attempts++
+		db, err := s.pool.Get(readyCtx, tenantID, dsn)
+		if err == nil {
+			return db, attempts, nil
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			return nil, attempts, err
+		}
+		lastErr = err
+		if readyCtx.Err() != nil {
+			return nil, attempts, fmt.Errorf("tenant db readiness deadline exceeded after %d attempts: %w", attempts, lastErr)
+		}
+		timer := time.NewTimer(retryDelay)
+		select {
+		case <-readyCtx.Done():
+			timer.Stop()
+			return nil, attempts, fmt.Errorf("tenant db readiness deadline exceeded after %d attempts: %w", attempts, lastErr)
+		case <-timer.C:
+		}
+	}
 }
 
 // GetInfo returns tenant info including agent and memory counts.

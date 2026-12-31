@@ -804,3 +804,147 @@ func TestBuildMemorySchema_DimensionsArg(t *testing.T) {
 		}
 	})
 }
+
+type sequencePool struct {
+	backend  string
+	attempts int
+	get      func(ctx context.Context, attempt int) (*sql.DB, error)
+}
+
+func (p *sequencePool) Backend() string {
+	return p.backend
+}
+
+func (p *sequencePool) Get(ctx context.Context, _ string, _ string) (*sql.DB, error) {
+	p.attempts++
+	return p.get(ctx, p.attempts)
+}
+
+func TestProvisionRetriesTransientDBReadiness(t *testing.T) {
+	newService := func(pool tenantDBPool, timeout, delay time.Duration) *TenantService {
+		svc := NewTenantService(
+			&mockTenantRepo{},
+			&mockProvisioner{info: &tenant.ClusterInfo{
+				ID:        "tenant-retry",
+				ClusterID: "cluster-retry",
+				Host:      "test-host",
+				Port:      4000,
+				Username:  "root",
+				Password:  "secret",
+				DBName:    "test",
+			}},
+			pool,
+			slog.New(slog.NewTextHandler(io.Discard, nil)),
+			"",
+			0,
+			0,
+			false,
+			encrypt.NewPlainEncryptor(),
+		)
+		svc.provisionDBReadinessTimeout = timeout
+		svc.provisionDBRetryDelay = delay
+		return svc
+	}
+
+	t.Run("succeeds after first connect deadline", func(t *testing.T) {
+		pool := &sequencePool{
+			backend: "tidb",
+			get: func(_ context.Context, attempt int) (*sql.DB, error) {
+				if attempt == 1 {
+					return nil, context.DeadlineExceeded
+				}
+				return nil, nil
+			},
+		}
+		svc := newService(pool, 200*time.Millisecond, time.Millisecond)
+		if _, err := svc.Provision(context.Background(), ProvisionRequest{}); err != nil {
+			t.Fatalf("Provision() error = %v, want nil", err)
+		}
+		if pool.attempts != 2 {
+			t.Fatalf("pool.Get attempts = %d, want 2", pool.attempts)
+		}
+	})
+
+	t.Run("stops at readiness deadline with wrapped cause", func(t *testing.T) {
+		pool := &sequencePool{
+			backend: "tidb",
+			get: func(_ context.Context, _ int) (*sql.DB, error) {
+				return nil, context.DeadlineExceeded
+			},
+		}
+		svc := newService(pool, 15*time.Millisecond, 5*time.Millisecond)
+		_, err := svc.Provision(context.Background(), ProvisionRequest{})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Provision() error = %v, want wrapped context.DeadlineExceeded", err)
+		}
+		if pool.attempts < 2 {
+			t.Fatalf("pool.Get attempts = %d, want at least 2", pool.attempts)
+		}
+	})
+
+	t.Run("respects earlier caller deadline", func(t *testing.T) {
+		pool := &sequencePool{
+			backend: "tidb",
+			get: func(ctx context.Context, _ int) (*sql.DB, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
+		svc := newService(pool, time.Second, 50*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+		defer cancel()
+		_, err := svc.Provision(ctx, ProvisionRequest{})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("Provision() error = %v, want wrapped context.DeadlineExceeded", err)
+		}
+		if pool.attempts != 1 {
+			t.Fatalf("pool.Get attempts = %d, want 1", pool.attempts)
+		}
+	})
+
+	t.Run("returns non-timeout error immediately", func(t *testing.T) {
+		boom := errors.New("access denied")
+		pool := &sequencePool{
+			backend: "tidb",
+			get: func(_ context.Context, _ int) (*sql.DB, error) {
+				return nil, boom
+			},
+		}
+		svc := newService(pool, 200*time.Millisecond, time.Millisecond)
+		_, err := svc.Provision(context.Background(), ProvisionRequest{})
+		if !errors.Is(err, boom) {
+			t.Fatalf("Provision() error = %v, want %v", err, boom)
+		}
+		if pool.attempts != 1 {
+			t.Fatalf("pool.Get attempts = %d, want 1", pool.attempts)
+		}
+	})
+
+	t.Run("GetInfo performs single pool attempt", func(t *testing.T) {
+		pool := &sequencePool{
+			backend: "tidb",
+			get: func(_ context.Context, _ int) (*sql.DB, error) {
+				return nil, context.DeadlineExceeded
+			},
+		}
+		svc := NewTenantService(
+			&mockTenantRepo{getTenant: &domain.Tenant{ID: "tenant-1", DBPassword: "pw"}},
+			nil,
+			pool,
+			slog.New(slog.NewTextHandler(io.Discard, nil)),
+			"",
+			0,
+			0,
+			false,
+			encrypt.NewPlainEncryptor(),
+		)
+		svc.provisionDBReadinessTimeout = 200 * time.Millisecond
+		svc.provisionDBRetryDelay = time.Millisecond
+		if _, err := svc.GetInfo(context.Background(), "tenant-1"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("GetInfo() error = %v, want context.DeadlineExceeded", err)
+		}
+		if pool.attempts != 1 {
+			t.Fatalf("GetInfo pool.Get attempts = %d, want 1", pool.attempts)
+		}
+	})
+}
