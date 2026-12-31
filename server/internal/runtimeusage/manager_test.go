@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -908,6 +909,14 @@ func TestManagerReservationRateLimitsUseGreaterDelay(t *testing.T) {
 			wantDelay:  time.Second,
 		},
 		{
+			name:       "retry after preserves jitter window width",
+			baseDelay:  400 * time.Millisecond,
+			maxDelay:   800 * time.Millisecond,
+			retryAfter: "1",
+			random:     func(n int64) int64 { return n - 1 },
+			wantDelay:  1200 * time.Millisecond,
+		},
+		{
 			name:       "jitter exceeds retry after",
 			baseDelay:  time.Second,
 			maxDelay:   2 * time.Second,
@@ -1153,6 +1162,107 @@ func TestManagerDefaultReservationRetryJitterRanges(t *testing.T) {
 	concrete.randomInt64N = func(int64) int64 { return 0 }
 	if got := concrete.reservationRetryDelay(0, conflictWithRetryAfter); got != 500*time.Millisecond {
 		t.Fatalf("registry conflict retry delay = %v, want jitter-only 500ms", got)
+	}
+
+	// Retry-After floor shifts the default window while preserving its 250ms width.
+	for _, code := range []reservationErrorCode{
+		reservationErrorCodeOperationInProgress,
+		reservationErrorCodeRegistryBusy,
+		reservationErrorCodeConcurrencyLimited,
+		reservationErrorCodeUnavailable,
+	} {
+		withFloor := newReservationError(code, true, time.Second)
+		concrete.randomInt64N = func(int64) int64 { return 0 }
+		if got := concrete.reservationRetryDelay(0, withFloor); got != time.Second {
+			t.Fatalf("%s first retry floor lower = %v, want 1s", code, got)
+		}
+		if got := concrete.reservationRetryDelay(1, withFloor); got != time.Second {
+			t.Fatalf("%s second retry floor lower = %v, want 1s", code, got)
+		}
+		concrete.randomInt64N = func(n int64) int64 { return n - 1 }
+		if got := concrete.reservationRetryDelay(0, withFloor); got != 1250*time.Millisecond {
+			t.Fatalf("%s first retry floor upper = %v, want 1250ms", code, got)
+		}
+		if got := concrete.reservationRetryDelay(1, withFloor); got != 1250*time.Millisecond {
+			t.Fatalf("%s second retry floor upper = %v, want 1250ms", code, got)
+		}
+	}
+
+	// A floor below the local minimum leaves the local range unchanged.
+	shortFloor := newReservationError(reservationErrorCodeRegistryBusy, true, 200*time.Millisecond)
+	concrete.randomInt64N = func(int64) int64 { return 0 }
+	if got := concrete.reservationRetryDelay(0, shortFloor); got != 500*time.Millisecond {
+		t.Fatalf("short floor lower = %v, want 500ms", got)
+	}
+	concrete.randomInt64N = func(n int64) int64 { return n - 1 }
+	if got := concrete.reservationRetryDelay(0, shortFloor); got != 750*time.Millisecond {
+		t.Fatalf("short floor upper = %v, want 750ms", got)
+	}
+
+	// Floor plus jitter saturates instead of overflowing time.Duration.
+	hugeFloor := newReservationError(reservationErrorCodeRegistryBusy, true, time.Duration(math.MaxInt64)-100*time.Millisecond)
+	concrete.randomInt64N = func(n int64) int64 { return n - 1 }
+	if got := concrete.reservationRetryDelay(0, hugeFloor); got != time.Duration(math.MaxInt64) {
+		t.Fatalf("overflow-safe delay = %v, want MaxInt64", got)
+	}
+}
+
+func TestManagerReservationUnavailableRetryAfterFloor(t *testing.T) {
+	tests := []struct {
+		name       string
+		retryAfter string
+		wantDelay  time.Duration
+	}{
+		{name: "valid positive integer", retryAfter: "1", wantDelay: 1250 * time.Millisecond},
+		{name: "missing header", retryAfter: "", wantDelay: 750 * time.Millisecond},
+		{name: "zero header", retryAfter: "0", wantDelay: 750 * time.Millisecond},
+		{name: "signed header", retryAfter: "+1", wantDelay: 750 * time.Millisecond},
+		{name: "malformed header", retryAfter: "abc", wantDelay: 750 * time.Millisecond},
+		{name: "overflowing header", retryAfter: "99999999999999999999", wantDelay: 750 * time.Millisecond},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			attempts := 0
+			client := NewHTTPClient("https://runtime-usage.example.com", "secret", time.Second)
+			client.client = &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				attempts++
+				if attempts == 1 {
+					headers := http.Header{}
+					if tt.retryAfter != "" {
+						headers.Set("Retry-After", tt.retryAfter)
+					}
+					return statusJSONResponse(
+						http.StatusServiceUnavailable,
+						`{"code":"unavailable","details":{"retryable":true}}`,
+						headers,
+					), nil
+				}
+				return jsonResponse(`{"status":"reserved"}`), nil
+			})}
+			runtimeManager := NewManager(Config{Enabled: true}, client, &captureWriter{}, nil)
+			concrete := runtimeManager.(*manager)
+			var delays []time.Duration
+			concrete.wait = func(_ context.Context, delay time.Duration) error {
+				delays = append(delays, delay)
+				return nil
+			}
+			concrete.randomInt64N = func(n int64) int64 { return n - 1 }
+
+			lease, err := runtimeManager.BeforeRecall(context.Background(), Subject{APIKeySubject: "api-key-subject"})
+			if err != nil {
+				t.Fatalf("BeforeRecall: %v", err)
+			}
+			if lease == nil || !lease.Reserved {
+				t.Fatal("BeforeRecall returned no active reservation")
+			}
+			if attempts != 2 {
+				t.Fatalf("Reserve attempts = %d, want 2", attempts)
+			}
+			if len(delays) != 1 || delays[0] != tt.wantDelay {
+				t.Fatalf("retry delays = %v, want [%v]", delays, tt.wantDelay)
+			}
+		})
 	}
 }
 
